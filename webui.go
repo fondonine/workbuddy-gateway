@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -121,7 +123,7 @@ func taskViewDefinitions() []scheduledTaskView {
 	return []scheduledTaskView{
 		{ID: "config_reload", Name: "配置热加载", Schedule: "每1秒；高频日志每60秒汇总", Enabled: true, IntervalSeconds: 1},
 		{ID: "credential_reload", Name: "凭据文件扫描", Schedule: fmt.Sprintf("每%d秒；高频日志每60秒汇总", cfg.ReloadInterval), Enabled: cfg.ReloadInterval > 0, IntervalSeconds: int64(cfg.ReloadInterval)},
-		{ID: "status_snapshot", Name: "状态快照写入", Schedule: "每3秒；高频日志每60秒汇总", Enabled: true, IntervalSeconds: 3},
+		{ID: "status_snapshot", Name: "状态快照检查", Schedule: "每3秒检查；变化时写入，空闲每60秒写入一次", Enabled: true, IntervalSeconds: int64(statusCheckInterval / time.Second)},
 		{ID: "token_check", Name: "令牌有效期检查", Schedule: "每5分钟；临近过期才续期", Enabled: true, IntervalSeconds: 300},
 		{ID: "keepalive", Name: "主动续期保活", Schedule: "每日 " + formatKeepaliveHours(cfg.KeepaliveHours) + "（服务器本地时间）", Enabled: keepaliveEnabled},
 		{ID: "keepalive_catchup", Name: "启动续期补跑", Schedule: "启动后90秒；只处理久未续期账号", Enabled: keepaliveEnabled, OneShot: true},
@@ -766,8 +768,141 @@ type webStatusResponse struct {
 	Health      accountHealth             `json:"health"`
 }
 
+type snapshotCache struct {
+	sync.Mutex
+	absPath     string
+	size        int64
+	modTimeNano int64
+	valid       bool
+	snap        statusSnapshot
+}
+
+var statusSnapshotMemCache snapshotCache
+
+// matches 由持有缓存锁的调用方使用。
+func (c *snapshotCache) matches(abs string, info os.FileInfo) bool {
+	return info != nil && info.Mode().IsRegular() && c.valid &&
+		c.absPath == abs && c.size == info.Size() && c.modTimeNano == info.ModTime().UnixNano()
+}
+
+func cloneStatusSnapshot(src statusSnapshot) statusSnapshot {
+	out := src
+	if src.Accounts != nil {
+		out.Accounts = make([]accountSnapshot, len(src.Accounts))
+		for i, a := range src.Accounts {
+			cp := a
+			if a.Alerts != nil {
+				cp.Alerts = append([]accountAlertMark(nil), a.Alerts...)
+			}
+			if a.SchedulingEnabled != nil {
+				v := *a.SchedulingEnabled
+				cp.SchedulingEnabled = &v
+			}
+			if a.ModelStates != nil {
+				cp.ModelStates = make(map[string]modelStateSnapshot, len(a.ModelStates))
+				for k, st := range a.ModelStates {
+					cp.ModelStates[k] = st
+				}
+			}
+			out.Accounts[i] = cp
+		}
+	}
+	if src.Models != nil {
+		out.Models = make([]modelStatSnapshot, len(src.Models))
+		for i, m := range src.Models {
+			cp := m
+			if m.Enabled != nil {
+				v := *m.Enabled
+				cp.Enabled = &v
+			}
+			out.Models[i] = cp
+		}
+	}
+	if src.ModelCatalog != nil {
+		out.ModelCatalog = make([]modelStatSnapshot, len(src.ModelCatalog))
+		for i, m := range src.ModelCatalog {
+			cp := m
+			if m.Enabled != nil {
+				v := *m.Enabled
+				cp.Enabled = &v
+			}
+			out.ModelCatalog[i] = cp
+		}
+	}
+	return out
+}
+
+// persistStatusSnapshot 只在内容变化或到了定期落盘时间时写文件。调用方串行化写入。
+func persistStatusSnapshot(snap statusSnapshot) (bool, error) {
+	abs, err := filepath.Abs(statusSnapshotFile)
+	if err != nil {
+		return false, err
+	}
+	info, _ := os.Stat(abs)
+	checkedAt := snap.UpdatedAt
+	statusSnapshotMemCache.Lock()
+	if statusSnapshotMemCache.matches(abs, info) && statusSnapshotMemCache.snap.checkedAt > 0 {
+		previous := statusSnapshotMemCache.snap
+		elapsed := checkedAt - previous.UpdatedAt
+		if elapsed >= 0 && elapsed < int64(statusWriteInterval/time.Second) {
+			snap.UpdatedAt, previous.UpdatedAt, previous.checkedAt = 0, 0, 0
+			if reflect.DeepEqual(snap, previous) {
+				statusSnapshotMemCache.snap.checkedAt = checkedAt
+				statusSnapshotMemCache.Unlock()
+				return false, nil
+			}
+			snap.UpdatedAt = checkedAt
+		}
+	}
+	statusSnapshotMemCache.Unlock()
+
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	tmp := abs + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp, abs); err != nil {
+		return false, err
+	}
+	info, err = os.Stat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return true, err
+	}
+	snap.checkedAt = checkedAt
+	statusSnapshotMemCache.Lock()
+	statusSnapshotMemCache.absPath = abs
+	statusSnapshotMemCache.size = info.Size()
+	statusSnapshotMemCache.modTimeNano = info.ModTime().UnixNano()
+	statusSnapshotMemCache.snap = snap
+	statusSnapshotMemCache.valid = true
+	statusSnapshotMemCache.Unlock()
+	return true, nil
+}
+
+func (snap statusSnapshot) isStale(now time.Time) bool {
+	checkedAt := snap.checkedAt
+	if checkedAt == 0 {
+		checkedAt = snap.UpdatedAt
+	}
+	return now.Unix()-checkedAt > 15
+}
+
 // readStatusSnapshot 读取 serve 周期写入的状态快照（与 monitor 命令同一数据源）。
 func readStatusSnapshot() (statusSnapshot, error) {
+	abs, absErr := filepath.Abs(statusSnapshotFile)
+	info, statErr := os.Stat(statusSnapshotFile)
+	if absErr == nil && statErr == nil && info.Mode().IsRegular() {
+		statusSnapshotMemCache.Lock()
+		if statusSnapshotMemCache.matches(abs, info) {
+			cached := cloneStatusSnapshot(statusSnapshotMemCache.snap)
+			statusSnapshotMemCache.Unlock()
+			return cached, nil
+		}
+		statusSnapshotMemCache.Unlock()
+	}
 	data, err := os.ReadFile(statusSnapshotFile)
 	if err != nil {
 		return statusSnapshot{}, err
@@ -778,6 +913,23 @@ func readStatusSnapshot() (statusSnapshot, error) {
 	}
 	if snap.UpdatedAt <= 0 {
 		return statusSnapshot{}, errors.New("状态快照没有有效更新时间")
+	}
+	if absErr == nil {
+		if freshInfo, freshErr := os.Stat(statusSnapshotFile); statErr == nil && freshErr == nil &&
+			info.ModTime().Equal(freshInfo.ModTime()) && os.SameFile(info, freshInfo) && int64(len(data)) == freshInfo.Size() {
+			statusSnapshotMemCache.Lock()
+			if statusSnapshotMemCache.matches(abs, freshInfo) {
+				snap.checkedAt = statusSnapshotMemCache.snap.checkedAt
+			} else if statusSnapshotMemCache.absPath != abs || statusSnapshotMemCache.snap.checkedAt == 0 {
+				// 保留本进程最后成功落盘的缓存，不用一次并发读盘的结果覆盖它。
+				statusSnapshotMemCache.absPath = abs
+				statusSnapshotMemCache.size = freshInfo.Size()
+				statusSnapshotMemCache.modTimeNano = freshInfo.ModTime().UnixNano()
+				statusSnapshotMemCache.snap = cloneStatusSnapshot(snap)
+				statusSnapshotMemCache.valid = true
+			}
+			statusSnapshotMemCache.Unlock()
+		}
 	}
 	return snap, nil
 }
@@ -848,7 +1000,7 @@ func handleWebUIStatus(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: snap.UpdatedAt,
 		Accounts:  snap.Accounts,
 		Models:    snap.Models,
-		Stale:     time.Now().Unix()-snap.UpdatedAt > 15,
+		Stale:     snap.isStale(time.Now()),
 	}
 	if resp.Accounts == nil {
 		resp.Accounts = []accountSnapshot{}
@@ -929,7 +1081,7 @@ func handleWebUIModels(w http.ResponseWriter, r *http.Request) {
 	writeAdminData(w, r, map[string]any{
 		"source":       modelSourceLabel(modelSourceFromSnapshots(models)),
 		"models":       models,
-		"stale":        time.Now().Unix()-snap.UpdatedAt > 15,
+		"stale":        snap.isStale(time.Now()),
 		"policyMode":   currentModelPolicyMode(),
 		"range":        rangeParam,
 		"rateRevision": rateDisplayRevision(time.Now()),
