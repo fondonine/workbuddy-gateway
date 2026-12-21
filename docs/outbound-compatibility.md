@@ -89,36 +89,24 @@ Messages 未指定 `output_config.format` 时保持原行为；显式提供的�
 
 ### 国内模型请求头及压缩
 
-国内站（`cn`）在 `official` 模式下对齐官方 `@tencent-ai/codebuddy-code@2.191.3` Linux CLI 的实测协议，而不再伪装成无 `X-Device-Token` 的 Windows 桌面端 `WorkBuddy/5.8.3`：
+仅国内模型 POST `/v2/chat/completions` 使用已采集的静态头：
 
-- **为什么切换为 Linux CLI 身份与端点**：官方 `2.191.3` 源码中 `TuringShieldSDK`（`channelId: 109137`）对 `darwin-arm64`、`darwin-x64`、`win32-x64` 强制采集原生 `X-Device-Token`，但对 **`linux-x64` 明确豁免**（不发送 `X-Device-Token` 也不发送 `X-Device-Token-Error`）。此前国内 `official` 模式向桌面端域名 `https://www.workbuddy.cn/v2/chat/completions` 声明 `WorkBuddy/5.8.3` + `x-stainless-os: Windows` 且缺少 `X-Device-Token`，同时 `debug.enabled` 会注入 `X-Parent-Request-ID`，导致首次模型 `HTTP 200` 完成后被上游异步风控吊销整个 OAuth 会话（`401 invalid_token` + 续期失败）。
-- **国内端点与鉴权生命周期**：
-  - 对话、`GET /v3/config`、`/agenttool/v1/*` 统一使用 `https://copilot.tencent.com`；
-  - 登录使用 `POST https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI`（带稳定的 `X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`，不带 `Origin`/`Referer`，并在返回的 `authUrl` 上补齐 `version=2.191.3`）；轮询 `auth/token` 与 `login/account` 使用相同 Linux CLI 头且不发送 `X-Device-*`；
-  - 续期使用 `POST https://copilot.tencent.com/v2/plugin/auth/token/refresh`，发送 `{}` 请求体、`X-Auth-Refresh-Source: plugin`、`X-Client-Platform: linux`、`X-Client-Product: CodeBuddy`、`X-Domain`，不带 `Origin`/`Referer`；
-  - 国际站（`intl`）的端点、UA、登录、刷新与模型请求头保持原逻辑不变。
-
-仅国内模型 POST `/v2/chat/completions` 使用以下静态头：
-
-- User-Agent：`CLI/2.191.3 CodeBuddy/2.191.3`
+- User-Agent：`WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0`
 - Accept：`application/json`
-- X-Client-Version / X-Client-Platform / X-Client-Product：`2.191.3 / linux / CodeBuddy`
-- X-IDE-Type / X-IDE-Name / X-IDE-Version：`CLI / CLI / 2.191.3`
-- X-Private-Data：`false`
+- X-IDE-Type / X-IDE-Name / X-IDE-Version：`WorkBuddy / WorkBuddy / 5.8.3`
+- X-Private-Data：`true`
 - X-Codebuddy-Request：`1`
 - X-Requested-With：`XMLHttpRequest`
-- x-stainless-*：`os=Linux`、`arch=x64`、`lang=js`、`runtime=node`、`package-version=7.39.0`、`runtime-version=v24.21.0`、`retry-count=0`
-- X-Agent-Intent / X-Agent-Runtime / X-Agent-Type / X-Agent-Core / X-Feature-Module / X-Agent-Purpose：`craft / other / main / agent-cli / cli_local / conversation`
+- x-stainless-*：对齐已采集的 Node SDK 静态值
+- X-Agent-Intent / X-Agent-Purpose / X-Agent-Type：`craft / conversation / main`
 - X-Product：`SaaS`
-- `X-Request-ID` 与 `X-Conversation-Message-ID` 使用相同的 32 位无连字符消息 ID；`X-Root-Request-ID` 与 `X-Conversation-Request-ID` 使用相同的 32 位无连字符轮次 ID。
+- X-Request-ID 与 X-Conversation-Message-ID 使用相同的 32 位消息 ID；
+  同一逻辑请求的安全重试沿用该标识。
 
 保留账号所属的 access token、用户/企业/域信息及会话标识；
-模型请求不再携带 `Origin`、`Referer`、`X-Client-ID`、`X-Refresh-Token`、`X-Device-Token`、`X-Device-Token-Error`、`acp-connection-id`、`X-Parent-Request-ID` 和缺省 `X-No-*` 头。开启 `debug.enabled` 时仅在本地记录关联信息，不再向国内 `official` 模型请求注入 `X-Parent-Request-ID` 或覆盖 32 位 `X-Trace-ID`。
-
-国内站 `official` 模型请求从企业账号的企业 ID 设置 `X-Tenant-Id`。W3C `traceparent`、B3 与 `X-Trace-ID` 共用 32 位链路 ID，同一逻辑请求重试时重新生成 16 位 span ID。
-上游 401 的普通日志记录 `[上游鉴权]`，`challenge=missing` 表示未收到
-`WWW-Authenticate`，`other` 表示未识别标准 Bearer 错误。`invalid_token`
-只表示本次访问令牌被拒，不据此判定刷新令牌失效。模型请求收到该挑战时，同一账号并发请求共享一次续期，取得不同的访问令牌后才在原账号重试一次。
+模型请求不再携带旧版 X-Client-ID、X-Client-Version、Origin、Referer、
+X-Refresh-Token 和缺省 X-No-* 头。
+登录、刷新、额度、模型目录等控制接口保持原逻辑。
 
 模型 JSON 使用 gzip 压缩，请求头与实际压缩字节、Content-Length 一致。
 响应压缩交给 Go HTTP 客户端处理，不声明无法解码的 br/compress 等能力。
@@ -127,8 +115,16 @@ Messages 未指定 `output_config.format` 时保持原行为；显式提供的�
 返回 HTTP 404 `Route Not Found`。因此当前仍使用 `/v2/chat/completions`，
 不把尚未支持的 Responses 上游路径切过去。
 
-国际站的 UA、认证头、站点和请求编码保持 legacy，不把国内 CLI 头复制到国际站。
+以下字段不凭空制造：
+
+- X-Device-Token 等设备凭证；
+- x-stainless / Node 运行时等不属于当前 Go 网关的 SDK 身份；
+- 不能可靠判断的 Agent 类型、用途和业务增长事件；
+- 未采集验证的 B3、ACP 等其他链路字段。
+
+国际站的 UA、认证头、站点和请求编码保持 legacy，不把国内桌面头复制到国际站。
 official 的正文准备规则仍适用于该请求；未知模型依旧不注入未经验证的采样字段。
+国内模型 URL 当前仍沿用原有账号站点配置，未改成抓包中另一域名，不把近似兼容宣传为完全相同的官方链路。
 
 ### Responses 工具保真
 
@@ -201,8 +197,7 @@ Grok Build 和其他模型标签按 `identity.replacements` 配置处理，保�
 
 - Chat 的 `delta.tool_calls` 省略值为 `""` 的 `id`、`type`、`function.name`；保留 `index`、`function.arguments` 与扩展字段。客户端按 `index` 累计参数。处理逐片完成，适用于全部模型与客户端。字段定义见 [OpenAI 流式工具调用说明](https://developers.openai.com/api/docs/guides/function-calling#streaming)。
 - Messages 的 thinking 开始事件包含 `thinking:""` 和 `signature:""`，随后发送 `thinking_delta`、`signature_delta` 和 `content_block_stop`，遵循 [Anthropic 流式事件示例](https://platform.claude.com/docs/en/build-with-claude/streaming#streaming-request-with-thinking)。当前结束签名由网关生成，仅用于本项目的兼容输出，不具备 Anthropic 服务端签名验证能力。
-- 客户端应在下一轮请求中完整回传推理历史。DeepSeek 保留 `assistant.reasoning_content` 并补齐上游所需字段，带工具请求的要求见 [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/)。
-- `minimax-m4` 发往 WorkBuddy 时会把已有的 `assistant.reasoning_content` 映射为 `assistant.reasoning`；两字段文本相同时只发送一份，不添加空白占位，也不改变思考档位。客户端仍按原协议收发。已丢失的推理无法回填，更新后可用新会话验证。
+- Chat 的非空 `reasoning_content` 原样传递；客户端在下一轮请求中完整回传推理历史。DeepSeek 带工具请求的要求见 [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/)。已经丢失的工具名称或推理文本无法由输出清理恢复，更新后使用新会话验证。
 
 本地回归覆盖交错工具分片、参数拼接、推理文本与工具结果回传。2026-11-01 使用 `deepseek-v4.1-flash` 完成合成 `echo` 请求验证：现有网关的响应经过修复后的转发函数，保留工具名称及推理内容，回传工具结果后得到正确回答。该验证在隔离进程中进行，未替换正在运行的网关，也未运行 Grok CLI 的完整会话。
 

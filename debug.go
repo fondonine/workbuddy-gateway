@@ -26,10 +26,19 @@ import (
 
 const runtimeConfigFile = "config.json"
 
-// 管理页从 gateway 日志聚合任务；低频的主动续期完成事件额外保留最近一条。
+// 只补充现有任务日志，不维护独立任务状态。管理页从 gateway 日志反向聚合这些记录。
 func logScheduledTask(task, phase, status, trace string, started, next time.Time, detail string) {
-	record := scheduledTaskEvent{Task: task, Phase: phase, Status: status, Trace: trace,
-		PID: os.Getpid(), At: time.Now().UnixMilli(), Detail: detail}
+	record := struct {
+		Task      string `json:"task"`
+		Phase     string `json:"phase"`
+		Status    string `json:"status,omitempty"`
+		Trace     string `json:"trace"`
+		PID       int    `json:"pid"`
+		At        int64  `json:"at"`
+		StartedAt int64  `json:"startedAt,omitempty"`
+		NextAt    int64  `json:"nextAt,omitempty"`
+		Detail    string `json:"detail,omitempty"`
+	}{Task: task, Phase: phase, Status: status, Trace: trace, PID: os.Getpid(), At: time.Now().UnixMilli(), Detail: detail}
 	if !started.IsZero() {
 		record.StartedAt = started.UnixMilli()
 	}
@@ -38,9 +47,6 @@ func logScheduledTask(task, phase, status, trace string, started, next time.Time
 	}
 	raw, _ := json.Marshal(record)
 	log.Printf("[定时任务] %s", raw)
-	if task == "keepalive" && phase == "completed" {
-		saveKeepaliveResult(record)
-	}
 }
 
 func startScheduledTask(task string, next time.Time) (string, time.Time) {
@@ -51,19 +57,12 @@ func startScheduledTask(task string, next time.Time) (string, time.Time) {
 
 // 高频本地检查每分钟记录最近一次执行，状态变化/实际变更立即记录，避免日志按秒膨胀。
 func logFrequentTask(task, status, detail string, started, next time.Time, last *time.Time, previous *string, changed bool) {
-	if shouldLogFrequentTask(status, last, previous, changed) {
-		logScheduledTask(task, "completed", status, newTraceID(), started, next, detail)
-	}
-}
-
-func shouldLogFrequentTask(status string, last *time.Time, previous *string, changed bool) bool {
 	now := time.Now()
-	due := last.IsZero() || now.Sub(*last) >= time.Minute || *previous != status || changed
-	if due {
+	if last.IsZero() || now.Sub(*last) >= time.Minute || *previous != status || changed {
+		logScheduledTask(task, "completed", status, newTraceID(), started, next, detail)
 		*last = now
 	}
 	*previous = status
-	return due
 }
 
 type runtimeFileConfig struct {

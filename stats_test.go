@@ -19,31 +19,13 @@ func resetStatsState(t *testing.T) {
 	requestStats.document = statsDocument{Schema: statsSchema, Accounts: map[string]statsAccount{}, Requests: []statsRequest{}}
 	requestStats.revision, requestStats.saved, requestStats.lastSaved = 0, 0, 0
 	requestStats.blocked, requestStats.enabled, requestStats.mode, requestStats.problem = false, false, "pending", ""
-	requestStats.requestsOrder, requestStats.requestsOrderLen, requestStats.requestsLastAt = 0, 0, 0
 	requestStats.Unlock()
-	statsQueryCache.Lock()
-	statsQueryCache.revision, statsQueryCache.queryKey, statsQueryCache.nowBucketMS = 0, "", 0
-	statsQueryCache.secretSeq, statsQueryCache.redactedBase = 0, nil
-	statsQueryCache.basePayload, statsQueryCache.bucketsStart = nil, nil
-	statsQueryCache.Unlock()
-	modelWindowCache.Lock()
-	modelWindowCache.revision, modelWindowCache.windowKey, modelWindowCache.result = 0, 0, nil
-	modelWindowCache.Unlock()
 	t.Cleanup(func() {
 		requestStats.Lock()
 		requestStats.document = statsDocument{Schema: statsSchema, Accounts: map[string]statsAccount{}, Requests: []statsRequest{}}
 		requestStats.revision, requestStats.saved, requestStats.lastSaved = 0, 0, 0
 		requestStats.blocked, requestStats.enabled, requestStats.mode, requestStats.problem = false, false, "pending", ""
-		requestStats.requestsOrder, requestStats.requestsOrderLen, requestStats.requestsLastAt = 0, 0, 0
 		requestStats.Unlock()
-		statsQueryCache.Lock()
-		statsQueryCache.revision, statsQueryCache.queryKey, statsQueryCache.nowBucketMS = 0, "", 0
-		statsQueryCache.secretSeq, statsQueryCache.redactedBase = 0, nil
-		statsQueryCache.basePayload, statsQueryCache.bucketsStart = nil, nil
-		statsQueryCache.Unlock()
-		modelWindowCache.Lock()
-		modelWindowCache.revision, modelWindowCache.windowKey, modelWindowCache.result = 0, 0, nil
-		modelWindowCache.Unlock()
 	})
 }
 
@@ -446,6 +428,68 @@ func TestStatsModelRanking(t *testing.T) {
 		t.Fatalf("status=%d", code)
 	} else if got := names(body); len(got) != 5 || got[0] != "big-model" {
 		t.Fatalf("全局排名错误: %v", got)
+	}
+}
+
+// 每日账号明细按 UTC+8 自然日切分；同一凭据文件换身份后仍合并为一行账号，
+// Token 与积分只累加实测 usage，缺失积分保持不可知。
+func TestStatsDailyAccountModelUsage(t *testing.T) {
+	chdirTemp(t)
+	resetStatsState(t)
+	loadOptionalStats()
+	day1 := time.Date(2026, 10, 13, 10, 0, 0, 0, statsZone)
+	day1Late := time.Date(2026, 10, 13, 23, 59, 0, 0, statsZone)
+	day2Early := time.Date(2026, 10, 14, 0, 1, 0, 0, statsZone)
+	requestStats.Lock()
+	requestStats.document.Accounts["a"] = statsAccount{File: `D:\gw\a.json`, Edition: "cn"}
+	// 同一文件重新登录后标识变化，明细必须按文件名合并。
+	requestStats.document.Accounts["a2"] = statsAccount{File: "a.json", Edition: "cn"}
+	requestStats.document.Accounts["b"] = statsAccount{File: "b.json", Edition: "intl"}
+	requestStats.document.Requests = []statsRequest{
+		statsTestRequest("a", "m1", day1, int64p(100), float64p(1)),
+		statsTestRequest("a", "m2", day1, int64p(30), nil),
+		statsTestRequest("a", "m1", day1Late, int64p(50), float64p(2)),
+		statsTestRequest("a2", "m1", day1, int64p(25), float64p(4)),
+		statsTestRequest("a", "m1", day2Early, int64p(7), float64p(8)),
+		statsTestRequest("b", "other", day1, int64p(999), float64p(16)),
+	}
+	requestStats.Unlock()
+	code, body := statsQuery(t, "period=day&start=2026-10-13&end=2026-10-14")
+	if code != http.StatusOK {
+		t.Fatalf("status=%d", code)
+	}
+	raw, ok := body["dailyAccounts"].([]any)
+	if !ok {
+		t.Fatalf("响应缺少 dailyAccounts: %v", body["dailyAccounts"])
+	}
+	if len(raw) != 4 {
+		t.Fatalf("每日明细行数=%d，期望 4: %v", len(raw), raw)
+	}
+	rows := map[string]map[string]any{}
+	for _, item := range raw {
+		row := item.(map[string]any)
+		key := row["day"].(string) + "|" + row["account"].(string) + "|" + row["edition"].(string) + "|" + row["model"].(string)
+		rows[key] = row
+	}
+	check := func(key string, requests, tokens, tokenSamples, creditSamples int, credits float64) {
+		t.Helper()
+		row, ok := rows[key]
+		if !ok {
+			t.Fatalf("缺少明细 %s；实际 %v", key, rows)
+		}
+		if row["requests"] != float64(requests) || row["tokens"] != float64(tokens) ||
+			row["tokenSamples"] != float64(tokenSamples) || row["creditSamples"] != float64(creditSamples) ||
+			row["credits"] != credits {
+			t.Fatalf("明细 %s 不正确: %+v", key, row)
+		}
+	}
+	check("2026-10-13|a.json|cn|m1", 3, 175, 3, 3, 7)
+	check("2026-10-13|a.json|cn|m2", 1, 30, 1, 0, 0)
+	check("2026-10-13|b.json|intl|other", 1, 999, 1, 1, 16)
+	check("2026-10-14|a.json|cn|m1", 1, 7, 1, 1, 8)
+	first := raw[0].(map[string]any)
+	if first["day"] != "2026-10-14" {
+		t.Fatalf("明细应按日期倒序，首行=%+v", first)
 	}
 }
 

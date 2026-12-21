@@ -99,6 +99,9 @@ func useRecoveryAccount(t *testing.T) {
 	accounts = []*Account{{Path: "recovery-synthetic.json", Auth: &StoredAuth{
 		Edition: "cn", Auth: StoredTokens{AccessToken: "synthetic", ExpiresAt: time.Now().Add(time.Hour).Unix()},
 	}}}
+	accountMu.Lock()
+	resetAccountAffinityLocked()
+	accountMu.Unlock()
 }
 
 func TestEmptyRecoveryAllProtocols(t *testing.T) {

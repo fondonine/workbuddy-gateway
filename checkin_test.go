@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -115,6 +116,54 @@ func TestCheckinSuccessAndAlreadyDonePreventAllFurtherAttempts(t *testing.T) {
 				t.Fatal("success not retained across restart")
 			}
 		})
+	}
+}
+
+func TestRefreshCheckinQuotasUpdatesQuotaAndSnapshot(t *testing.T) {
+	chdirTemp(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/billing/meter/get-user-resource-summary" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"Packages":[
+			{"CycleTotalCapacity":"200","CycleUsedCapacity":"0","CycleRemainCapacity":"200"},
+			{"CycleTotalCapacity":"500","CycleUsedCapacity":"500","CycleRemainCapacity":"0"},
+			{"CycleTotalCapacity":"1500","CycleUsedCapacity":"2.6","CycleRemainCapacity":"1497.4"}
+		],"IsPaidUser":false}}`))
+	}))
+	defer server.Close()
+	oldOrigin, oldClient := profileCN.Origin, cfg.HttpClient
+	profileCN.Origin, cfg.HttpClient = server.URL, server.Client()
+	acc := &Account{Path: "workbuddy-checkin-quota.json", Auth: &StoredAuth{
+		Edition: "cn", Auth: StoredTokens{AccessToken: "synthetic-token"},
+		Account: StoredAccount{UID: "synthetic-uid"},
+	}, QuotaTotal: 2100, QuotaRemaining: 1597.4, QuotaKnown: true}
+	accountMu.Lock()
+	oldAccounts := accounts
+	accounts = []*Account{acc}
+	accountMu.Unlock()
+	t.Cleanup(func() {
+		profileCN.Origin, cfg.HttpClient = oldOrigin, oldClient
+		accountMu.Lock()
+		accounts = oldAccounts
+		accountMu.Unlock()
+	})
+
+	target := checkinTargetLocked(acc)
+	if got := refreshCheckinQuotas([]manualCheckinTarget{{target: target, path: acc.Path}}); got != 1 {
+		t.Fatalf("refreshed=%d", got)
+	}
+	if acc.QuotaTotal != 2200 || math.Abs(acc.QuotaRemaining-1697.4) > 0.001 {
+		t.Fatalf("quota after checkin = %.2f/%.2f", acc.QuotaRemaining, acc.QuotaTotal)
+	}
+	snap, err := readStatusSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Accounts) != 1 || snap.Accounts[0].Path != acc.Path ||
+		snap.Accounts[0].QuotaTotal != 2200 || math.Abs(snap.Accounts[0].QuotaRemaining-1697.4) > 0.001 {
+		t.Fatalf("snapshot not refreshed: %+v", snap.Accounts)
 	}
 }
 

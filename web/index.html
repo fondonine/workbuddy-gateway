@@ -16,13 +16,19 @@
   <div class="topbar-right">
     <span class="conn" id="conn">未连接</span>
     <div class="meta" id="meta"></div>
-    <button id="logout" class="ghost hidden" type="button">退出</button>
+    <span class="key-field">
+      <label for="apiKey">管理 Key</label>
+      <input id="apiKey" type="password" placeholder="独立管理 Key" autocomplete="off">
+    </span>
+    <button id="saveKey" type="button">登录</button>
+    <button id="logout" class="ghost" type="button">退出</button>
     <button id="themeToggle" class="ghost" type="button" title="切换主题">主题</button>
   </div>
 </header>
 
 <nav class="tabs hidden" id="tabs">
   <button class="tab active" data-tab="overview" type="button">总览</button>
+  <button class="tab" data-tab="daily" type="button">每日用量</button>
   <button class="tab" data-tab="accounts" type="button">账号池</button>
   <button class="tab" data-tab="models" type="button">模型列表</button>
   <button class="tab" data-tab="logs" type="button">日志</button>
@@ -40,15 +46,6 @@
     ② 直接在服务器上编辑 config.json，把 gateway.adminKey 设为随机字符串，保存后约 1 秒生效。
     自动生成仅限本机，避免远程抢先初始化；设置完成后可从其他设备使用管理 Key 登录。</p>
   <button id="initializeAdmin" type="button">生成并保存管理 Key</button>
-</section>
-
-<section id="loginPanel" class="login-panel card hidden" aria-labelledby="loginPanelTitle">
-  <h2 id="loginPanelTitle">管理控制台登录</h2>
-  <p class="hint">请输入服务器 <code>config.json</code> 中的 <code>gateway.adminKey</code>。管理 Key 与模型 API Key 相互独立，仅保存在当前浏览器标签页会话中。</p>
-  <div class="login-panel-row">
-    <input id="apiKey" type="password" placeholder="输入独立管理 Key (gateway.adminKey)" autocomplete="off" aria-label="管理 Key">
-    <button id="saveKey" type="button">登录控制台</button>
-  </div>
 </section>
 
 <main id="dashboard" class="hidden">
@@ -110,6 +107,36 @@
     </div>
   </section>
 
+  <section id="panel-daily" class="panel">
+    <div class="card">
+      <div class="card-title">每日账号模型用量 <span id="dailyRange" class="hint"></span></div>
+      <div class="stats-controls">
+        <label class="stats-account">账号范围<select id="dailyScope"><option value="">全局 · 全部账号</option></select></label>
+        <label>开始日期<input id="dailyStart" type="date"></label>
+        <label>结束日期<input id="dailyEnd" type="date"></label>
+        <button id="dailyApply" type="button">查询</button>
+      </div>
+      <p id="dailyInfo" class="hint" role="status" aria-live="polite">等待统计</p>
+      <p class="hint">按北京时间自然日聚合；同一凭据文件重新登录前后的记录合并展示。每个「日期 + 账号」组末尾有跨模型小计。</p>
+      <div class="daily-chart-toolbar">
+        <div class="card-title">每日用量构成</div>
+        <div class="daily-chart-controls">
+          <label class="daily-metric">统计维度
+            <select id="dailyDimension"><option value="account">账号</option><option value="model">模型</option></select>
+          </label>
+          <label class="daily-metric">图形指标
+            <select id="dailyMetric"><option value="tokens">总 Token</option><option value="credits">积分</option><option value="requests">请求数</option></select>
+          </label>
+        </div>
+      </div>
+      <div id="dailyChart" class="daily-pie-wrap"><p class="stats-empty">等待统计</p></div>
+      <div class="table-wrap daily-table-wrap"><table id="dailyTable">
+        <thead><tr><th>日期</th><th>账号</th><th>站点</th><th>模型</th><th>请求</th><th>总 Token</th><th>输入 / 输出</th><th>积分</th></tr></thead>
+        <tbody><tr><td colspan="8" class="empty">等待统计</td></tr></tbody>
+      </table></div>
+    </div>
+  </section>
+
   <section id="panel-accounts" class="panel">
     <div class="card">
       <div class="card-title">
@@ -122,7 +149,9 @@
       <p id="accountFilterStatus" class="hint hidden" role="status"></p>
       <div class="account-toolbar">
         <button id="addAccountBtn" type="button">添加账号</button>
+        <button id="checkinAllBtn" class="ghost" type="button" title="依次为账号池内的国内个人账号执行一次签到">一键签到</button>
         <span id="addAccountHint" class="hint">凭据直接写入程序运行目录，无需手工放置文件。</span>
+        <span id="checkinAllStatus" class="hint" role="status" aria-live="polite"></span>
       </div>
       <section id="addAccountPanel" class="add-account-panel hidden" aria-labelledby="addAccountTitle">
         <h3 id="addAccountTitle">添加账号</h3>
@@ -156,7 +185,7 @@
         <table id="accountsTable">
           <thead>
             <tr>
-              <th>#</th><th>全局调度</th><th>凭据文件</th><th>账号</th><th>站点</th><th>状态</th>
+              <th>#</th><th>全局调度</th><th>凭据文件</th><th>账号</th><th>备注</th><th>站点</th><th>状态</th>
               <th>Token 有效期</th><th>总额度</th><th>已用</th><th>剩余</th>
               <th>套餐</th><th>签到</th><th>模型冷却</th>
               <th>上次续期</th><th>续期失败</th><th>操作</th>
@@ -283,24 +312,11 @@
         <label for="apiKeyEnabled"><input id="apiKeyEnabled" type="checkbox"> 开启模型 API Key 校验</label>
       </div>
       <div class="settings-row">
-        <label for="newAPIKeyLabel">Key 标签</label>
-        <input id="newAPIKeyLabel" type="text" maxlength="64" autocomplete="off" placeholder="可选，例如：笔记本 / 手机 / CI">
+        <label for="modelAPIKey">模型 API Key</label>
+        <input id="modelAPIKey" type="password" autocomplete="new-password" placeholder="开启校验时必须设置；已有 Key 可留空保留">
+        <span id="apiKeyState" class="hint"></span>
       </div>
-      <div class="settings-row">
-        <label for="newAPIKeyValue">Key 值</label>
-        <input id="newAPIKeyValue" type="password" autocomplete="new-password" placeholder="留空则自动生成 32 位随机 Key">
-        <div class="api-key-actions">
-          <button id="generateAPIKey" type="button">随机生成</button>
-          <button id="addAPIKey" type="button">添加 Key</button>
-        </div>
-      </div>
-      <p id="apiKeyState" class="hint" role="status">加载 Key 列表…</p>
-      <div class="table-wrap"><table id="apiKeyTable">
-        <thead><tr><th>标签</th><th>Key</th><th>创建时间</th><th>操作</th></tr></thead>
-        <tbody></tbody>
-      </table></div>
-      <p class="hint">Key 明文默认隐藏，点「显示」可查看；明文只显示在当前页面，不写入浏览器存储或日志。删除后立即失效；鉴权开启时不能删除最后一条 Key，必须先显式关闭鉴权并保存。</p>
-      <p class="hint">关闭时，客户端不带 Key 或使用任意 Key 均可调用模型。开启时必须匹配下面任意一条 Key；保存后立即生效，已有流式请求不被主动中断。</p>
+      <p class="hint">关闭时，客户端不带 Key 或使用任意 Key 均可调用模型。开启时必须匹配已保存的 API Key；保存后立即生效，已有流式请求不被主动中断。</p>
       <button id="saveAPISettings" type="button">保存 API 访问设置</button>
       <div class="settings-ports">
         <div>API 监听端口：<strong id="apiPortValue">-</strong></div>

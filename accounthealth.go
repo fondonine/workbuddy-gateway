@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,7 +21,9 @@ type accountHealth struct {
 	State   string   `json:"state"` // healthy / degraded / unavailable / empty / unknown
 }
 
-// 保持账号表的可用口径；全局主动停用也在分母内，不能被排除后虚报100%。
+// 已停用账号不进入分子和分母：全局调度关闭后该账号不再属于当前可调度范围，
+// 用它拉低健康度等于把用户主动缩池误报成故障。授权失效、过期、冷却、
+// 额度耗尽等仍处于启用状态的账号照常计入分母。
 // 这不是某个指定模型的可调度率，不把单模型冷却等同于整个账号失效。
 func summarizeAccountHealth(accs []accountSnapshot, stale bool) accountHealth {
 	if stale {
@@ -29,16 +32,27 @@ func summarizeAccountHealth(accs []accountSnapshot, stale bool) accountHealth {
 	if len(accs) == 0 {
 		return accountHealth{State: "empty"}
 	}
-	healthy := 0
+	enabled := make([]accountSnapshot, 0, len(accs))
 	for _, acc := range accs {
-		if acc.State == "active" && (acc.SchedulingEnabled == nil || *acc.SchedulingEnabled) {
+		if acc.SchedulingEnabled != nil && !*acc.SchedulingEnabled {
+			continue
+		}
+		enabled = append(enabled, acc)
+	}
+	if len(enabled) == 0 {
+		// 全部账号都被主动停用时，没有可计算的健康度，不能虚报 100% 或 0%。
+		return accountHealth{State: "no_enabled"}
+	}
+	healthy := 0
+	for _, acc := range enabled {
+		if acc.State == "active" {
 			healthy++
 		}
 	}
 	// 向下保留一位，避免999/1000四舍五入成100%。
-	percent := math.Floor(float64(healthy)*1000/float64(len(accs))) / 10
+	percent := math.Floor(float64(healthy)*1000/float64(len(enabled))) / 10
 	state := "degraded"
-	if healthy == len(accs) {
+	if healthy == len(enabled) {
 		state = "healthy"
 	} else if healthy == 0 {
 		state = "unavailable"
@@ -53,7 +67,6 @@ type accountAlertRule struct {
 }
 
 var accountAlertRules = map[string]accountAlertRule{
-	"auth_invalid":   {"登录失效", "urgent", "上游确认登录态已失效，账号已停止调度，请重新登录。"},
 	"disabled":       {"账号失效", "urgent", "登录授权已失效，账号已停止调度，请重新登录。"},
 	"expired":        {"账号过期", "important", "访问令牌已过期，请检查自动续期结果或重新登录。"},
 	"paid_exhausted": {"积分用尽", "important", "已确认账号额度耗尽，收费模型暂不可用；等待额度恢复。"},
@@ -125,10 +138,6 @@ func parseAccountLogEvent(line, file string) (accountLogEvent, bool) {
 			}
 		}
 	case strings.HasPrefix(body, "[Auth] "):
-		if name := accountBetween(" 登录失效，已立即停止调度"); name != "" {
-			event.Account, event.State = name, "auth_invalid"
-			break
-		}
 		for _, suffix := range []string{" 判定登录态失效", " 授权失效，已禁止调度", " 已停止调度；"} {
 			if name := accountBetween(suffix); name != "" {
 				event.Account, event.State = name, "disabled"
@@ -204,39 +213,30 @@ func readAccountAlertLogs() (accountAlertScan, error) {
 		}
 		size := min(info.Size(), budget)
 		start := info.Size() - size
-		var prevLine string
-		var hasPrev bool
-		partRead, scanErr := scanLogRangeLines(f, start, size, start > 0, func(raw []byte) {
-			if hasPrev {
-				if event, ok := parseAccountLogEvent(prevLine, name); ok {
-					key := event.Account + "\x00" + event.State
-					if old, exists := scan.Events[key]; !exists || event.At > old.At {
-						scan.Events[key] = event
-					}
-				}
-			}
-			prevLine = string(raw)
-			hasPrev = true
-		})
-		// 若文件末尾以 '\n' 正常结束，最后一行也是完整行；否则忽略尚未写完整的尾部。
-		var tailByte [1]byte
-		if scanErr == nil && hasPrev && size > 0 {
-			if n, err := f.ReadAt(tailByte[:], start+size-1); n == 1 && (err == nil || errors.Is(err, io.EOF)) && tailByte[0] == '\n' {
-				if event, ok := parseAccountLogEvent(prevLine, name); ok {
-					key := event.Account + "\x00" + event.State
-					if old, exists := scan.Events[key]; !exists || event.At > old.At {
-						scan.Events[key] = event
-					}
-				}
-			}
-		}
+		data := make([]byte, size)
+		n, readErr := f.ReadAt(data, start)
 		f.Close()
-		if scanErr != nil {
+		if (readErr != nil && readErr != io.EOF) || int64(n) != size {
 			return scan, errors.New("账号告警日志读取中变化，请重试")
 		}
-		scan.Scanned += partRead
+		scan.Scanned += size
 		if start > 0 {
 			scan.Truncated = true
+			if end := bytes.IndexByte(data, '\n'); end >= 0 {
+				data = data[end+1:]
+			} else {
+				data = nil
+			}
+		}
+		// 忽略最后尚未写完整的一行。
+		lines := bytes.Split(data, []byte{'\n'})
+		for _, line := range lines[:len(lines)-1] {
+			if event, ok := parseAccountLogEvent(string(line), name); ok {
+				key := event.Account + "\x00" + event.State
+				if old, exists := scan.Events[key]; !exists || event.At > old.At {
+					scan.Events[key] = event
+				}
+			}
 		}
 	}
 	return scan, nil
@@ -318,7 +318,7 @@ func handleWebUIAccountAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[账号告警] traceId=%s 结果=成功 条目=%d 缺少日志=%d 扫描字节=%d 扫描截断=%t 排序=最新日志优先 说明=先剔除已恢复项，再按时间倒序取前100条；等级只用于颜色和标签，不含令牌或上游错误正文", debugTraceID(r), len(alerts), missing, scan.Scanned, scan.Truncated)
 	writeAdminData(w, r, map[string]any{
-		"alerts": alerts, "updatedAt": snap.UpdatedAt, "stale": snap.isStale(time.Now()),
+		"alerts": alerts, "updatedAt": snap.UpdatedAt, "stale": time.Now().Unix()-snap.UpdatedAt > 15,
 		"source": "gateway 普通日志", "missingLogCount": missing,
 		"scanTruncated": scan.Truncated, "listTruncated": limited,
 	})

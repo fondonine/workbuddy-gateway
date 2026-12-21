@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -126,18 +127,18 @@ func TestProfileForEdition(t *testing.T) {
 	if p := profileForEdition("intl"); p.Base != "https://www.workbuddy.ai" || p.Origin != "https://www.workbuddy.ai" {
 		t.Errorf("intl profile base/origin unexpected: %+v", p)
 	}
-	if p := profileForEdition("cn"); p.Base != "https://copilot.tencent.com" || p.Platform != "CLI" {
+	if p := profileForEdition("cn"); p.Base != "https://copilot.tencent.com" || p.Platform != "VSCode" {
 		t.Errorf("cn profile base/platform unexpected: %+v", p)
 	}
 }
 
-// 验证各站点上游 URL 构建与预期契约一致（国内站 CLI 2.191.3 / 国际站不变）
+// 验证各站点上游 URL 构建与旧版常量完全一致（国内站回归）+ 国际站正确
 func TestUpstreamProfileURLs(t *testing.T) {
 	cn := profileForEdition("cn")
-	if got := cn.authStateURL(); got != "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI" {
+	if got := cn.authStateURL(); got != "https://copilot.tencent.com/v2/plugin/auth/state?platform=VSCode" {
 		t.Errorf("cn authStateURL = %s", got)
 	}
-	if got := cn.chatURL(); got != "https://copilot.tencent.com/v2/chat/completions" {
+	if got := cn.chatURL(); got != "https://www.workbuddy.cn/v2/chat/completions" {
 		t.Errorf("cn chatURL = %s", got)
 	}
 	if got := cn.tokenRefreshURL(); got != "https://copilot.tencent.com/v2/plugin/auth/token/refresh" {
@@ -228,6 +229,510 @@ func TestNextAccountRoundRobin(t *testing.T) {
 		t.Fatalf("round robin failed: %s %s %s", a1.Path, a2.Path, a3.Path)
 	}
 	t.Logf("round-robin order: %s %s %s", a1.Path, a2.Path, a3.Path)
+}
+
+// 有余额时按剩余额度从高到低选号，不再按固定轮询顺序。
+func TestNextAccountPrefersHighestRemainingQuota(t *testing.T) {
+	accountMu.Lock()
+	accounts = []*Account{
+		{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 120},
+		{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 900},
+		{Path: "c.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 450},
+	}
+	rrIndex = 0
+	accountMu.Unlock()
+
+	acc, err := nextAccount()
+	if err != nil || acc.Path != "b.json" {
+		t.Fatalf("expected highest-balance account b.json, got acc=%v err=%v", acc, err)
+	}
+}
+
+// 余额相等时保留轮询顺序，避免始终落到同一个账号。
+func TestNextAccountQuotaTieKeepsRoundRobin(t *testing.T) {
+	accountMu.Lock()
+	accounts = []*Account{
+		{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 100},
+		{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 100},
+	}
+	rrIndex = 0
+	accountMu.Unlock()
+
+	a1, _ := nextAccount()
+	a2, _ := nextAccount()
+	a3, _ := nextAccount()
+	if a1.Path != "a.json" || a2.Path != "b.json" || a3.Path != "a.json" {
+		t.Fatalf("equal quota should keep round robin, got %s %s %s", a1.Path, a2.Path, a3.Path)
+	}
+}
+
+// 本地扣减后下一次选号应立即转向余额更高的账号。
+func TestQuotaConsumptionRebalancesSelection(t *testing.T) {
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 100}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 90}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+
+	first, _, err := nextAccountForModel("m", nil)
+	if err != nil || first.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", first, err)
+	}
+	consumeAccountQuota(a, "m", 20, 1)
+	second, _, err := nextAccountForModel("m", nil)
+	if err != nil || second.Path != "b.json" {
+		t.Fatalf("after consuming a, expected b.json, got %v err=%v", second, err)
+	}
+	consumeAccountQuota(b, "m", 5, 2)
+	third, _, err := nextAccountForModel("m", nil)
+	if err != nil || third.Path != "b.json" {
+		t.Fatalf("b still has more balance, got %v err=%v", third, err)
+	}
+	consumeAccountQuota(b, "m", 10, 3)
+	fourth, _, err := nextAccountForModel("m", nil)
+	if err != nil || fourth.Path != "a.json" {
+		t.Fatalf("balances rebalanced, expected a.json, got %v err=%v", fourth, err)
+	}
+}
+
+// 不限量账号视为最高余额；未知额度账号不参与本地扣减。
+func TestQuotaSelectionUnlimitedAndUnknown(t *testing.T) {
+	unlimited := &Account{Path: "unlimited.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaUnlimited: true, QuotaRemaining: -1}
+	limited := &Account{Path: "limited.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 5000}
+	accountMu.Lock()
+	accounts = []*Account{limited, unlimited}
+	rrIndex = 0
+	accountMu.Unlock()
+	acc, _, err := nextAccountForModel("m", nil)
+	if err != nil || acc.Path != "unlimited.json" {
+		t.Fatalf("unlimited should rank first, got %v err=%v", acc, err)
+	}
+
+	unknown := &Account{Path: "unknown.json", Auth: &StoredAuth{}, QuotaRemaining: 50}
+	consumeAccountQuota(unknown, "m", 10, 1)
+	if unknown.QuotaRemaining != 50 || unknown.QuotaUsed != 0 {
+		t.Fatalf("unknown quota must not be decremented: remaining=%v used=%v", unknown.QuotaRemaining, unknown.QuotaUsed)
+	}
+
+	consumeAccountQuota(unlimited, "m", 10, 2)
+	if unlimited.QuotaRemaining != -1 {
+		t.Fatalf("unlimited quota must not be decremented: %v", unlimited.QuotaRemaining)
+	}
+}
+
+func TestConsumeAccountQuotaMarksExhausted(t *testing.T) {
+	acc := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaUsed: 10, QuotaRemaining: 5}
+	consumeAccountQuota(acc, "m", 7, 1)
+	if acc.QuotaUsed != 17 || acc.QuotaRemaining != 0 || !acc.QuotaExhausted {
+		t.Fatalf("expected exhausted account: used=%v remaining=%v exhausted=%v", acc.QuotaUsed, acc.QuotaRemaining, acc.QuotaExhausted)
+	}
+}
+
+func resetAffinityForTest() {
+	accountMu.Lock()
+	resetAccountAffinityLocked()
+	accountMu.Unlock()
+}
+
+// 同一会话/模型在余额差小于 300 时必须继续用已绑定账号。
+func TestAffinityKeepsAccountWithinMargin(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1611}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1466}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-within-margin"
+
+	first, _, err := nextAccountForModelWithAffinity("m", nil, key)
+	if err != nil || first.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", first, err)
+	}
+	consumeAccountQuota(a, "m", 100, 1)
+	second, _, err := nextAccountForModelWithAffinity("m", nil, key)
+	if err != nil || second.Path != "a.json" {
+		t.Fatalf("affinity should keep a.json within 300, got %v err=%v", second, err)
+	}
+}
+
+// 余额差达到 300 后才允许切换。
+func TestAffinitySwitchesAt300Gap(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1611}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1466}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-300-gap"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	consumeAccountQuota(a, "m", 200, 1)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("gap 55 should keep a.json, got %v err=%v", acc, err)
+	}
+	consumeAccountQuota(a, "m", 200, 2)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("gap 255 should keep a.json, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	if entry := accountAffinityByKey[key]; entry != nil {
+		entry.boundAt = time.Now().Add(-2 * time.Minute)
+	}
+	accountMu.Unlock()
+	consumeAccountQuota(a, "m", 100, 3)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "b.json" {
+		t.Fatalf("gap 355 should switch to b.json, got %v err=%v", acc, err)
+	}
+}
+
+// 已绑定账号不可用时立即重绑到下一个可用账号。
+func TestAffinityRebindsWhenCurrentUnavailable(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1611}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1466}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-rebind"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	a.CooldownUntil = time.Now().Add(time.Hour)
+	accountMu.Unlock()
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "b.json" {
+		t.Fatalf("cooldown should rebind to b.json, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	bound := ""
+	if entry := accountAffinityByKey[key]; entry != nil {
+		bound = entry.path
+	}
+	accountMu.Unlock()
+	if bound != "b.json" {
+		t.Fatalf("affinity should be updated to b.json, got %q", bound)
+	}
+}
+
+// 不同会话即使共享账号池，也不能互相覆盖绑定。
+func TestAffinityIsPerConversation(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1611}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1600}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, "affinity-conv-1"); err != nil || acc.Path != "a.json" {
+		t.Fatalf("conv1 expected a.json, got %v err=%v", acc, err)
+	}
+	consumeAccountQuota(a, "m", 100, 1)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, "affinity-conv-2"); err != nil || acc.Path != "b.json" {
+		t.Fatalf("conv2 should pick highest b.json, got %v err=%v", acc, err)
+	}
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, "affinity-conv-1"); err != nil || acc.Path != "a.json" {
+		t.Fatalf("conv1 should keep a.json, got %v err=%v", acc, err)
+	}
+}
+
+// 绑定过期后重新按余额选择。
+func TestAffinityExpiresToBest(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1611}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1466}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-expire"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	b.QuotaRemaining = 2000
+	if entry := accountAffinityByKey[key]; entry != nil {
+		entry.expiresAt = time.Now().Add(-time.Second)
+	}
+	accountMu.Unlock()
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "b.json" {
+		t.Fatalf("expired affinity should pick b.json, got %v err=%v", acc, err)
+	}
+}
+
+// 当前账号低于保留线时，即使余额差不足 300 也提前切换。
+func TestAffinitySwitchesBelowReserve(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 25}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 20}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-reserve"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	consumeAccountQuota(a, "m", 10, 1)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "b.json" {
+		t.Fatalf("reserve should switch to b.json, got %v err=%v", acc, err)
+	}
+}
+
+func TestAdaptiveSwitchThresholdByTotal(t *testing.T) {
+	small := &Account{QuotaTotal: 400}
+	medium := &Account{QuotaTotal: 2500}
+	if got := accountSwitchThresholdLocked(small, "m"); got != 50 {
+		t.Fatalf("400 total threshold = %v, want 50", got)
+	}
+	if got := accountSwitchThresholdLocked(medium, "m"); got != 300 {
+		t.Fatalf("2500 total threshold = %v, want 300", got)
+	}
+	medium.ModelStates = map[string]*modelRuntimeState{
+		"m": {CachePrompt: 10000, CacheHit: 8000},
+	}
+	if got := accountSwitchThresholdLocked(medium, "m"); got != 450 {
+		t.Fatalf("high cache hit threshold = %v, want 450", got)
+	}
+}
+
+func TestEffectiveScorePenalizesActiveSessions(t *testing.T) {
+	a := &Account{Path: "a.json", QuotaKnown: true, QuotaRemaining: 1000, QuotaTotal: 2000,
+		ModelStates: map[string]*modelRuntimeState{"m": {CostClass: modelCostPaid, AvgCredit: 10, CreditSamples: 5}}}
+	b := &Account{Path: "b.json", QuotaKnown: true, QuotaRemaining: 1000, QuotaTotal: 2000,
+		ModelStates: map[string]*modelRuntimeState{"m": {CostClass: modelCostPaid, AvgCredit: 10, CreditSamples: 5}}}
+
+	scoreA, effectiveA := quotaSelectionMetricsLocked(a, "m", map[string]int{"a.json": 5})
+	scoreB, effectiveB := quotaSelectionMetricsLocked(b, "m", nil)
+	if effectiveA != 950 || effectiveB != 1000 {
+		t.Fatalf("effective balances = %v/%v, want 950/1000", effectiveA, effectiveB)
+	}
+	if scoreA >= scoreB {
+		t.Fatalf("active sessions should lower score: a=%v b=%v", scoreA, scoreB)
+	}
+}
+
+func setModelConcurrencyForTest(t *testing.T, acc *Account, active int) {
+	t.Helper()
+	key, err := filepath.Abs(acc.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelConcurrency.mu.Lock()
+	modelConcurrency.limits = normalizeConcurrentConfig(concurrentFileConfig{})
+	if modelConcurrency.accounts == nil {
+		modelConcurrency.accounts = make(map[string]int)
+	}
+	if active <= 0 {
+		delete(modelConcurrency.accounts, key)
+	} else {
+		modelConcurrency.accounts[key] = active
+	}
+	modelConcurrency.total = active
+	modelConcurrency.mu.Unlock()
+	t.Cleanup(func() {
+		modelConcurrency.mu.Lock()
+		delete(modelConcurrency.accounts, key)
+		modelConcurrency.total = 0
+		modelConcurrency.mu.Unlock()
+	})
+}
+
+func TestConcurrencySpillKeepsBinding(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1500, QuotaTotal: 2500}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1400, QuotaTotal: 2500}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-spill"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	setModelConcurrencyForTest(t, a, 4)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "b.json" {
+		t.Fatalf("full bound account should spill to b.json, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	bound := ""
+	spilled := false
+	if entry := accountAffinityByKey[key]; entry != nil {
+		bound, spilled = entry.path, entry.spilled
+	}
+	accountMu.Unlock()
+	if bound != "a.json" || !spilled {
+		t.Fatalf("binding should stay on a.json and mark spilled, got %q spilled=%t", bound, spilled)
+	}
+	setModelConcurrencyForTest(t, a, 0)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("free bound account should be reused, got %v err=%v", acc, err)
+	}
+}
+
+func TestPlannedSwitchSetsWarmFlag(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1500, QuotaTotal: 2500}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1400, QuotaTotal: 2500}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-warm-flag"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	b.QuotaRemaining = 1900
+	if entry := accountAffinityByKey[key]; entry != nil {
+		entry.boundAt = time.Now().Add(-2 * time.Minute)
+	}
+	accountMu.Unlock()
+	out, err := nextAccountSelection("m", nil, key)
+	if err != nil || out.acc.Path != "b.json" || !out.warm {
+		t.Fatalf("planned switch should choose b and warm, got acc=%v warm=%t err=%v", out.acc, out.warm, err)
+	}
+}
+
+func TestUnavailableRebindDoesNotWarm(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1500, QuotaTotal: 2500}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1400, QuotaTotal: 2500}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	key := "affinity-rebind-nowarm"
+
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, key); err != nil || acc.Path != "a.json" {
+		t.Fatalf("expected a.json first, got %v err=%v", acc, err)
+	}
+	accountMu.Lock()
+	a.CooldownUntil = time.Now().Add(time.Hour)
+	accountMu.Unlock()
+	out, err := nextAccountSelection("m", nil, key)
+	if err != nil || out.acc.Path != "b.json" || out.warm {
+		t.Fatalf("unavailable rebind should not warm, got acc=%v warm=%t err=%v", out.acc, out.warm, err)
+	}
+}
+
+func TestObserveModelUsageStatsCacheFeedback(t *testing.T) {
+	acc := &Account{Path: "cache.json", QuotaTotal: 2500}
+	observeModelUsageStats(acc, "m", map[string]any{
+		"prompt_tokens": 1000, "cache_read_input_tokens": 600,
+	})
+	accountMu.Lock()
+	state := acc.ModelStates[normalizeModelName("m")]
+	accountMu.Unlock()
+	if state == nil || state.CachePrompt != 1000 || state.CacheHit != 600 {
+		t.Fatalf("cache stats = %+v, want prompt=1000 hit=600", state)
+	}
+	if got := accountSwitchThresholdLocked(acc, "m"); got <= 300 {
+		t.Fatalf("cache hit should raise threshold, got %v", got)
+	}
+}
+
+func TestStatsRestorePreservesCacheStats(t *testing.T) {
+	acc := &Account{
+		Path: "stats-cache.json",
+		Auth: &StoredAuth{Edition: "cn", Account: StoredAccount{UID: "u1"}},
+		ModelStates: map[string]*modelRuntimeState{
+			"m": {CostClass: modelCostPaid, CachePrompt: 12, CacheHit: 3, AvgCredit: 2, CreditSamples: 4},
+		},
+	}
+	accountMu.Lock()
+	id, _ := statsAccountIDLocked(acc)
+	oldAccounts := accounts
+	accounts = []*Account{acc}
+	accountMu.Unlock()
+	requestStats.Lock()
+	oldEnabled, oldDoc := requestStats.enabled, requestStats.document
+	requestStats.enabled = true
+	requestStats.document = statsDocument{Accounts: map[string]statsAccount{
+		id: {ModelStates: map[string]modelStateSnapshot{"m": {CostClass: modelCostPaid}}},
+	}}
+	requestStats.Unlock()
+	t.Cleanup(func() {
+		requestStats.Lock()
+		requestStats.enabled, requestStats.document = oldEnabled, oldDoc
+		requestStats.Unlock()
+		accountMu.Lock()
+		accounts = oldAccounts
+		accountMu.Unlock()
+	})
+
+	accountMu.Lock()
+	restoreStatsAccountStatesLocked()
+	state := acc.ModelStates["m"]
+	accountMu.Unlock()
+	if state == nil || state.CachePrompt != 12 || state.CacheHit != 3 || state.CreditSamples != 4 || state.AvgCredit != 2 {
+		t.Fatalf("stats restore lost cache/cost fields: %+v", state)
+	}
+}
+
+func TestObserveModelCreditUpdatesAverage(t *testing.T) {
+	acc := &Account{Path: "avg.json", Auth: &StoredAuth{Edition: "cn"}, QuotaKnown: true, QuotaRemaining: 1000, QuotaTotal: 2000}
+	accountMu.Lock()
+	oldAccounts := accounts
+	accounts = []*Account{acc}
+	accountMu.Unlock()
+	t.Cleanup(func() {
+		accountMu.Lock()
+		accounts = oldAccounts
+		accountMu.Unlock()
+	})
+	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	observeModelCredit(req, acc, "m", map[string]any{"credit": 2.0, "total_tokens": 200}, 1)
+	observeModelCredit(req, acc, "m", map[string]any{"credit": 4.0, "total_tokens": 200}, 2)
+	accountMu.Lock()
+	state := acc.ModelStates[normalizeModelName("m")]
+	accountMu.Unlock()
+	if state == nil || state.CreditSamples != 2 || math.Abs(state.AvgCredit-2.4) > 1e-9 {
+		t.Fatalf("average credit = %+v, want samples=2 avg=2.4", state)
+	}
+}
+
+func TestNewConversationPrefersFreeSlot(t *testing.T) {
+	resetAffinityForTest()
+	a := &Account{Path: "a.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1500, QuotaTotal: 2500}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaKnown: true, QuotaRemaining: 1400, QuotaTotal: 2500}
+	accountMu.Lock()
+	accounts = []*Account{a, b}
+	rrIndex = 0
+	accountMu.Unlock()
+	setModelConcurrencyForTest(t, a, 4)
+	if acc, _, err := nextAccountForModelWithAffinity("m", nil, "new-conversation"); err != nil || acc.Path != "b.json" {
+		t.Fatalf("new conversation should avoid full a.json, got %v err=%v", acc, err)
+	}
+}
+
+func TestBuildWarmPayload(t *testing.T) {
+	raw := []byte(`{"model":"m","stream":true,"stream_options":{"include_usage":true},"max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}`)
+	out := buildWarmPayload(raw)
+	if out == nil {
+		t.Fatal("warm payload is nil")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["stream"] != false || obj["max_tokens"] != float64(16) {
+		t.Fatalf("warm payload stream/max_tokens = %v/%v", obj["stream"], obj["max_tokens"])
+	}
+	if _, ok := obj["stream_options"]; ok {
+		t.Fatal("stream_options should be removed")
+	}
 }
 
 // 验证冷却屏蔽：冷却中的账号被跳过，由另一账号代偿
@@ -610,31 +1115,22 @@ func TestCheckinAccountCNAndSkipIntl(t *testing.T) {
 	}
 }
 
+// 验证授权失效识别（401/403 / invalid token / 登录过期等）
 func TestIsAuthFailure(t *testing.T) {
 	cases := []struct {
 		status int
 		body   string
 		want   bool
 	}{
-		{401, "{}", false},
-		{403, "", false},
-		{401, "<html>invalid token 12153</html>", false},
-		{401, `{"msg":"unauthorized","request_id":"12153"}`, false},
-		{403, `{"msg":"permission denied"}`, false},
-		{403, `{"code":11140,"msg":"content failed safety review"}`, false},
-		{401, `{"code":"12153"}`, true},
-		{200, `{"code":12153}`, true},
-		{400, `{"error":"invalid_grant"}`, true},
-		{401, `{"error":{"message":"Offline user session not found"}}`, true},
-		{403, `{"msg":"refresh token revoked"}`, true},
+		{401, "{}", true},
+		{403, "{}", true},
 		{400, `{"msg":"invalid token"}`, true},
-		{400, "unauthorized", false},
+		{400, "unauthorized", true},
 		{400, "登录已过期", true},
 		{400, "登录失效，请重新登录", true},
 		{400, "some other error", false},
 		{429, "频率限制", false},
 		{500, "{}", false},
-		{500, `{"msg":"invalid token"}`, false},
 	}
 	for _, c := range cases {
 		if got := isAuthFailure(c.status, c.body); got != c.want {
@@ -677,6 +1173,44 @@ func TestNextAccountAllDisabled(t *testing.T) {
 	t.Logf("all-disabled error: %v", err)
 }
 
+// 验证 disableAccount：停止调度并写入失效标记。
+// 删除凭据需要「只读校验明确确认不可用」，测试环境没有 HTTP 客户端时应保守保留文件。
+func TestDisableAccount(t *testing.T) {
+	dir := t.TempDir()
+	authPath := dir + "/workbuddy-test.json"
+	// 写一个假的凭据文件
+	if err := os.WriteFile(authPath, []byte(`{"auth":{"accessToken":"x"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	acc := &Account{Path: authPath, Auth: &StoredAuth{
+		Auth:    StoredTokens{AccessToken: "x"},
+		Account: StoredAccount{Nickname: "tester", UID: "uid-1"},
+	}}
+
+	disableAccount(acc, "令牌刷新失败 (HTTP 401): invalid token")
+
+	accountMu.Lock()
+	disabled := acc.Disabled
+	reason := acc.DisabledReason
+	accountMu.Unlock()
+	if !disabled {
+		t.Fatal("account should be marked disabled")
+	}
+	if reason == "" {
+		t.Fatal("disabled reason should be recorded")
+	}
+	// 无法确认凭据失效时必须保留文件：删除不可逆，误删只能重新登录。
+	if _, err := os.Stat(authPath); err != nil {
+		t.Fatalf("无法确认凭据失效时应保留凭据文件, stat err=%v", err)
+	}
+	// 失效标记文件应存在
+	if _, err := os.Stat(markerPath(authPath)); err != nil {
+		t.Fatalf("marker file should exist: %v", err)
+	}
+	t.Logf("disableAccount works: disabled=%v reason=%q", disabled, reason)
+}
+
 // 验证失效标记文件可被恢复为失效账号（Auth 为 nil），并提示重新登录
 func TestLoadDisabledMarkers(t *testing.T) {
 	dir := t.TempDir()
@@ -684,12 +1218,11 @@ func TestLoadDisabledMarkers(t *testing.T) {
 
 	// 构造失效标记文件
 	marker := disabledMarker{
-		Path:        authPath,
-		Reason:      "授权失效（令牌刷新失败 HTTP 401）",
-		DisabledAt:  time.Now().Unix(),
-		AuthInvalid: true,
-		Nickname:    "tester",
-		UID:         "uid-1",
+		Path:       authPath,
+		Reason:     "授权失效（令牌刷新失败 HTTP 401）",
+		DisabledAt: time.Now().Unix(),
+		Nickname:   "tester",
+		UID:        "uid-1",
 	}
 	data, _ := json.Marshal(marker)
 	if err := os.WriteFile(markerPath(authPath), data, 0600); err != nil {
@@ -716,8 +1249,8 @@ func TestLoadDisabledMarkers(t *testing.T) {
 		t.Fatalf("expected 1 disabled account, got %d", len(accounts))
 	}
 	acc := accounts[0]
-	if !acc.Disabled || !acc.AuthInvalid || acc.Auth != nil {
-		t.Fatalf("expected auth-invalid account with nil Auth, got disabled=%v authInvalid=%v authNil=%v", acc.Disabled, acc.AuthInvalid, acc.Auth == nil)
+	if !acc.Disabled || acc.Auth != nil {
+		t.Fatalf("expected disabled account with nil Auth, got disabled=%v authNil=%v", acc.Disabled, acc.Auth == nil)
 	}
 	if acc.Nickname != "tester" || acc.UID != "uid-1" {
 		t.Fatalf("marker nickname/uid not restored: %+v", acc)
@@ -920,7 +1453,7 @@ func TestTailLines(t *testing.T) {
 	t.Logf("tailLines(2) = %v", lines)
 }
 
-// 验证状态快照写入：含 active / cooldown / auth_invalid / disabled 四种状态
+// 验证状态快照写入：含 active / cooldown / disabled 三种状态
 func TestWriteStatusSnapshot(t *testing.T) {
 	oldDir, err := os.Getwd()
 	if err != nil {
@@ -942,7 +1475,6 @@ func TestWriteStatusSnapshot(t *testing.T) {
 			Auth:    StoredTokens{AccessToken: "x", ExpiresAt: time.Now().Add(time.Hour).Unix()},
 			Account: StoredAccount{Nickname: "bob", UID: "u2"},
 		}, CooldownUntil: time.Now().Add(30 * time.Minute), CooldownMsg: "频率限制"},
-		{Path: "login-invalid.json", AuthInvalid: true, Disabled: true, DisabledReason: "refresh token revoked", Nickname: "invalid", UID: "u-invalid"},
 		{Path: "c.json", Disabled: true, DisabledReason: "revoked", Nickname: "carol", UID: "u3"},
 	}
 	accountMu.Unlock()
@@ -957,15 +1489,15 @@ func TestWriteStatusSnapshot(t *testing.T) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Accounts) != 4 {
-		t.Fatalf("expected 4 accounts in snapshot, got %d", len(snap.Accounts))
+	if len(snap.Accounts) != 3 {
+		t.Fatalf("expected 3 accounts in snapshot, got %d", len(snap.Accounts))
 	}
 	states := map[string]bool{}
 	for _, a := range snap.Accounts {
 		states[a.State] = true
 	}
-	if !states["active"] || !states["cooldown"] || !states["auth_invalid"] || !states["disabled"] {
-		t.Fatalf("expected all four states in snapshot, got %v", states)
+	if !states["active"] || !states["cooldown"] || !states["disabled"] {
+		t.Fatalf("expected all three states in snapshot, got %v", states)
 	}
 	if snap.Accounts[0].QuotaTotal != 2000 || snap.Accounts[0].QuotaUsed != 1500 || snap.Accounts[0].QuotaRemaining != 500 || !snap.Accounts[0].IsPaidUser || !snap.Accounts[0].QuotaKnown {
 		t.Fatalf("quota fields not preserved in snapshot: %+v", snap.Accounts[0])

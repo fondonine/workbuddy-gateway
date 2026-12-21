@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -68,11 +66,7 @@ func suggestCredentialFileName() string {
 	if err == nil {
 		if entries, readErr := os.ReadDir(dir); readErr == nil {
 			for _, e := range entries {
-				name := strings.TrimSuffix(e.Name(), ".disabled")
-				if !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
-					continue
-				}
-				if n, convErr := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "workbuddy"), ".json")); convErr == nil {
+				if n, ok := credentialSlot(e.Name()); ok {
 					used[n] = true
 				}
 			}
@@ -83,6 +77,26 @@ func suggestCredentialFileName() string {
 			return fmt.Sprintf("workbuddy%d.json", n)
 		}
 	}
+}
+
+// credentialSlot 同时识别 workbuddy4.json 与 workbuddy-4-xinjiu.json，
+// 以及对应的 .json.disabled 失效标记。
+func credentialSlot(name string) (int, bool) {
+	name = strings.TrimSuffix(name, ".disabled")
+	if !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
+		return 0, false
+	}
+	rest := strings.TrimPrefix(name, "workbuddy")
+	rest = strings.TrimPrefix(rest, "-")
+	rest = strings.TrimSuffix(rest, ".json")
+	if i := strings.IndexByte(rest, '-'); i >= 0 {
+		rest = rest[:i]
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // loginSession 是一次进行中的扫码登录。CLI 的 login 与网页新增账号共用这条路径，
@@ -191,94 +205,15 @@ func scheduleForgetLoginSession(id string) {
 	})
 }
 
-func stableGatewayDeviceID() string {
-	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
-		if raw, err := os.ReadFile(path); err == nil {
-			id := strings.ToLower(strings.TrimSpace(string(raw)))
-			if len(id) == 32 {
-				valid := true
-				for _, c := range id {
-					if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-						valid = false
-						break
-					}
-				}
-				if valid {
-					return id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
-				}
-			}
-		}
-	}
-	return uuid.NewSHA1(conversationNamespace, []byte("device\x00"+hostInstanceID())).String()
-}
-
-func encodedGatewayDeviceName() string {
-	return url.PathEscape(hostInstanceID())
-}
-
-func applyCNCLIBaseHeaders(r *http.Request, prof *upstreamProfile) {
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Accept", "application/json, text/plain, */*")
-	r.Header.Set("X-Requested-With", "XMLHttpRequest")
-	r.Header.Set("User-Agent", prof.ClientUA)
-	r.Header.Set("X-Product", prof.Product)
-	r.Header.Set("X-Client-Version", prof.ClientVer)
-	r.Header.Set("X-Client-Platform", "linux")
-	r.Header.Set("X-Client-Product", "CodeBuddy")
-	r.Header.Set("X-Domain", "copilot.tencent.com")
-	r.Header.Set("X-Request-ID", strings.ReplaceAll(uuid.NewString(), "-", ""))
-}
-
-func ensureCLIAuthURLVersion(rawURL, ver string) string {
-	if ver == "" {
-		return rawURL
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	q := parsed.Query()
-	if q.Get("version") != "" {
-		return rawURL
-	}
-	q.Set("version", ver)
-	parsed.RawQuery = q.Encode()
-	return parsed.String()
-}
-
 // beginAccountLogin 复用 CLI login 的同一条流程：先取 state 与二维码，再轮询换取 token 并落地凭据。
 func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 	prof := profileForEdition(site)
 	client := &http.Client{Timeout: 30 * time.Second, Jar: cfg.HttpClient.Jar}
-	var stateHeaders func(*http.Request)
-	var pollHeaders func(*http.Request)
-	if prof.Key == "cn" {
-		devID := stableGatewayDeviceID()
-		devName := encodedGatewayDeviceName()
-		stateHeaders = func(r *http.Request) {
-			applyCNCLIBaseHeaders(r, prof)
-			r.Header.Set("X-Device-Id", devID)
-			r.Header.Set("X-Channel-Device-Id", devID)
-			r.Header.Set("X-Device-Name", devName)
-			r.Header.Set("X-No-Authorization", "true")
-			r.Header.Set("X-No-User-Id", "true")
-			r.Header.Set("X-No-Enterprise-Id", "true")
-			r.Header.Set("X-No-Department-Info", "true")
-		}
-		pollHeaders = func(r *http.Request) {
-			applyCNCLIBaseHeaders(r, prof)
-			r.Header.Set("X-No-Authorization", "true")
-			r.Header.Set("X-No-User-Id", "true")
-			r.Header.Set("X-No-Enterprise-Id", "true")
-			r.Header.Set("X-No-Department-Info", "true")
-		}
-	} else {
-		pollHeaders = func(r *http.Request) {
-			commonHeaders(r, prof)
-			r.Header.Set("X-No-Authorization", "1")
-		}
+	pollHeaders := func(r *http.Request) {
+		commonHeaders(r, prof)
+		r.Header.Set("X-No-Authorization", "1")
 	}
-	data, _, err := doJSON(client, http.MethodPost, prof.authStateURL(), stateHeaders, bytes.NewReader([]byte("{}")))
+	data, _, err := doJSON(client, http.MethodPost, prof.authStateURL(), nil, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return nil, fmt.Errorf("获取登录状态失败: %w", err)
 	}
@@ -286,9 +221,6 @@ func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 	_ = json.Unmarshal(data, &st)
 	if st.State == "" || st.AuthURL == "" {
 		return nil, errors.New("上游返回的登录状态信息异常，请重试")
-	}
-	if prof.Key == "cn" {
-		st.AuthURL = ensureCLIAuthURLVersion(st.AuthURL, prof.ClientVer)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &loginSession{
@@ -329,14 +261,6 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 			}
 			var acct accountData
 			acctHeaders := func(r *http.Request) {
-				if s.prof.Key == "cn" {
-					applyCNCLIBaseHeaders(r, s.prof)
-					if domain := strings.TrimSpace(tok.Domain); domain != "" {
-						r.Header.Set("X-Domain", domain)
-					}
-					r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
-					return
-				}
 				commonHeaders(r, s.prof)
 				r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 			}
@@ -359,7 +283,7 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 				s.finish("failed", "保存凭据失败："+err.Error(), nil, "")
 				return
 			}
-			if err := ensureAccountLoaded(targetPath, trace); err != nil {
+			if err := ensureAccountLoaded(targetPath); err != nil {
 				log.Printf("[网页登录] traceId=%s 阶段=加入账号池 结果=失败 凭据=%s 原因=%v 业务影响=文件已写入，可在下次扫描时加载",
 					trace, filepath.Base(targetPath), err)
 			}
@@ -373,19 +297,18 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 }
 
 // ensureAccountLoaded 让刚写入的凭据立刻进入账号池，不依赖目录扫描是否覆盖该文件。
-func ensureAccountLoaded(path, trace string) error {
-	_, reloadErr := reloadAccountsResult(trace)
+func ensureAccountLoaded(path string) error {
+	if _, err := reloadAccountsResult(); err != nil {
+		return err
+	}
 	accountMu.Lock()
 	for _, acc := range accounts {
-		if resolved, err := filepath.Abs(acc.Path); err == nil && resolved == path {
+		if acc.Path == path {
 			accountMu.Unlock()
 			return nil
 		}
 	}
 	accountMu.Unlock()
-	if reloadErr != nil {
-		log.Printf("[账号新增] traceId=%s 凭据=%s 阶段=目录扫描 结果=部分失败 说明=单独加载刚保存的凭据 原因=%s", trace, filepath.Base(path), safeDebugError(reloadErr))
-	}
 	sa, err := loadAccountFile(path)
 	if err != nil {
 		return err
@@ -393,7 +316,7 @@ func ensureAccountLoaded(path, trace string) error {
 	accountMu.Lock()
 	accounts = append(accounts, &Account{Path: path, Auth: sa, Edition: profileForEdition(sa.Edition).Key})
 	accountMu.Unlock()
-	log.Printf("[账号新增] traceId=%s 凭据=%s 结果=已加入账号池 说明=目录扫描未覆盖该文件时由网页新增流程直接补入", trace, filepath.Base(path))
+	log.Printf("[账号新增] 凭据=%s 结果=已加入账号池 说明=目录扫描未覆盖该文件时由网页新增流程直接补入", filepath.Base(path))
 	return nil
 }
 
@@ -404,48 +327,29 @@ func findLoginSession(id string) *loginSession {
 }
 
 // deleteAccountCredential 删除指定凭据文件（只认账号池里已有的那个路径）。
-func deleteAccountCredential(name, trace string) (string, error) {
+func deleteAccountCredential(name string) (string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
+	if name == "" || name != filepath.Base(name) {
 		return "", errors.New("凭据名无效")
 	}
 	accountMu.Lock()
-	var exact string
-	var nameMatches []string
+	target, duplicates := "", 0
 	for _, acc := range accounts {
-		if acc.Path == name {
-			exact = acc.Path
-		}
-		if name == filepath.Base(acc.Path) {
-			nameMatches = append(nameMatches, acc.Path)
+		if filepath.Base(acc.Path) == name {
+			duplicates++
+			target = acc.Path
 		}
 	}
 	accountMu.Unlock()
-	target := exact
+	if duplicates > 1 {
+		return "", errors.New("存在同名凭据，无法确定要删除哪一个")
+	}
 	if target == "" {
-		if name != filepath.Base(name) {
-			return "", errors.New("凭据路径不在账号池中")
-		}
-		if len(nameMatches) == 0 {
-			return "", errors.New("账号不存在或已删除")
-		}
-		target = nameMatches[0]
+		return "", errors.New("账号不存在或已删除")
 	}
 	if !accountFileNamePattern.MatchString(filepath.Base(target)) {
 		return "", errors.New("凭据名不符合 workbuddy*.json，拒绝删除")
 	}
-	resolved, err := filepath.Abs(target)
-	if err != nil {
-		return "", fmt.Errorf("无法解析凭据路径：%w", err)
-	}
-	if exact == "" {
-		for _, p := range nameMatches[1:] {
-			if abs, err := filepath.Abs(p); err != nil || abs != resolved {
-				return "", errors.New("存在同名凭据，请指定账号池中的完整路径")
-			}
-		}
-	}
-	log.Printf("[账号删除] traceId=%s 阶段=匹配账号池 凭据=%s 结果=找到目标，开始检查文件", trace, target)
 	info, err := os.Lstat(target)
 	switch {
 	case err == nil:
@@ -456,20 +360,20 @@ func deleteAccountCredential(name, trace string) (string, error) {
 			return "", fmt.Errorf("删除凭据失败：%w", err)
 		}
 	case errors.Is(err, os.ErrNotExist):
-		// 凭据文件可能已不存在，只在账号池里留下失效提示项。
+		// 授权失效流程可能已经删掉了凭据文件，只在账号池里留下失效提示项。
 		// 这种条目仍应允许用户从网页显式删除。
 	default:
 		return "", fmt.Errorf("凭据不可读取：%w", err)
 	}
 	if err := os.Remove(markerPath(target)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("[账号删除] traceId=%s 凭据=%s 失效标记清除失败：%v", trace, filepath.Base(target), err)
+		log.Printf("[账号删除] 凭据=%s 失效标记清除失败：%v", filepath.Base(target), err)
 	}
 	// 显式删除必须无条件移出账号池：热加载收敛会保留 Disabled 的失效提示项，
 	// 只删除凭据文件无法让网页和 CLI 里的条目消失。
 	accountMu.Lock()
 	kept := make([]*Account, 0, len(accounts))
 	for _, acc := range accounts {
-		if abs, err := filepath.Abs(acc.Path); err == nil && abs == resolved {
+		if acc.Path == target {
 			continue
 		}
 		kept = append(kept, acc)
@@ -481,11 +385,11 @@ func deleteAccountCredential(name, trace string) (string, error) {
 		rrIndex = 0
 	}
 	accountMu.Unlock()
-	_, _ = reloadAccountsResult(trace)
+	reloadAccountsResult()
 	requestQuotaScan()
 	// 立即刷新状态快照，避免网页在下一次 3 秒快照前继续显示已删除账号。
 	if err := writeStatusSnapshot(); err != nil {
-		log.Printf("[账号删除] traceId=%s 凭据=%s 状态快照刷新失败：%v", trace, filepath.Base(target), err)
+		log.Printf("[账号删除] 凭据=%s 状态快照刷新失败：%v", filepath.Base(target), err)
 	}
 	return target, nil
 }
@@ -585,9 +489,7 @@ func handleWebUIAccountCancel(w http.ResponseWriter, r *http.Request) {
 
 // handleWebUIAccountDelete 删除指定凭据文件。
 func handleWebUIAccountDelete(w http.ResponseWriter, r *http.Request) {
-	trace := debugTraceID(r)
 	if r.Method != http.MethodPost {
-		log.Printf("[账号删除] traceId=%s 阶段=请求校验 结果=拒绝 原因=仅支持POST 返回状态码=405 业务影响=未修改凭据", trace)
 		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST")
 		return
 	}
@@ -595,11 +497,11 @@ func handleWebUIAccountDelete(w http.ResponseWriter, r *http.Request) {
 		File string `json:"file"`
 	}
 	if err := decodeAdminJSON(w, r, &input); err != nil {
-		log.Printf("[账号删除] traceId=%s 阶段=请求校验 结果=拒绝 原因=请求格式无效 返回状态码=400 业务影响=未修改凭据", trace)
 		writeJSONError(w, http.StatusBadRequest, "删除账号请求格式无效")
 		return
 	}
-	target, err := deleteAccountCredential(input.File, trace)
+	trace := debugTraceID(r)
+	target, err := deleteAccountCredential(input.File)
 	if err != nil {
 		log.Printf("[账号删除] traceId=%s 阶段=删除凭据 结果=失败 凭据=%s 原因=%v 返回状态码=400 业务影响=凭据与账号池均未变化",
 			trace, input.File, err)

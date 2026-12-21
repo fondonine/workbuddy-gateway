@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -92,10 +91,8 @@ type webSearchFetchRequest struct {
 // webSearchSearchError carries an upstream request failure.
 // status==0 表示网络层失败（没有拿到 HTTP 响应）。
 type webSearchSearchError struct {
-	status      int
-	err         error
-	authInvalid bool
-	noFailover  bool
+	status int
+	err    error
 }
 
 func (e *webSearchSearchError) Error() string {
@@ -154,7 +151,7 @@ func handleWebSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	obj, acc, callErr := executeWebTool(r, traceID, "联网搜索", func(acc *Account, auth *StoredAuth, prof *upstreamProfile) (map[string]any, *webSearchSearchError) {
+	obj, acc, callErr := executeWebTool(traceID, "联网搜索", func(acc *Account, auth *StoredAuth, prof *upstreamProfile) (map[string]any, *webSearchSearchError) {
 		return requestWebSearch(r, payload, auth, prof, prof.agentToolBase())
 	})
 	if obj != nil && callErr == nil {
@@ -166,7 +163,7 @@ func handleWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusUnauthorized, "no_auth", "没有可用的登录凭据，请先登录账号")
 		return
 	}
-	status, errType, message := classifyWebSearchFailure(callErr)
+	status, errType, message := classifyWebSearchFailure(callErr.status, callErr)
 	log.Printf("[联网搜索] traceId=%s 阶段=上游调用 账号=%s 状态码=%d 结果=失败 原因=%s",
 		traceID, baseNameOf(acc), callErr.status, safeDebugError(callErr))
 	writeUpstreamError(w, r, status, errType, message)
@@ -230,7 +227,7 @@ func handleWebFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	obj, acc, callErr := executeWebTool(r, traceID, "网页抓取", func(acc *Account, auth *StoredAuth, prof *upstreamProfile) (map[string]any, *webSearchSearchError) {
+	obj, acc, callErr := executeWebTool(traceID, "网页抓取", func(acc *Account, auth *StoredAuth, prof *upstreamProfile) (map[string]any, *webSearchSearchError) {
 		return requestWebFetch(r, payload, auth, prof, prof.agentToolBase())
 	})
 	if obj != nil && callErr == nil {
@@ -242,7 +239,7 @@ func handleWebFetch(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusUnauthorized, "no_auth", "没有可用的登录凭据，请先登录账号")
 		return
 	}
-	status, errType, message := classifyWebSearchFailure(callErr)
+	status, errType, message := classifyWebSearchFailure(callErr.status, callErr)
 	log.Printf("[网页抓取] traceId=%s 阶段=上游调用 账号=%s 状态码=%d 结果=失败 原因=%s",
 		traceID, baseNameOf(acc), callErr.status, safeDebugError(callErr))
 	writeUpstreamError(w, r, status, errType, message)
@@ -273,38 +270,25 @@ func requestWebFetch(r *http.Request, payload []byte, auth *StoredAuth, prof *up
 	return obj, nil
 }
 
-// applyAgentToolHeaders 为国内站 /agenttool/* 补齐官方 CodeBuddy CLI 2.191.3 Linux 身份头。
+// applyAgentToolHeaders 为国内站 /agenttool/* 补齐官方桌面身份头。
 //
 // 模型请求的同类头由 applyObservedDesktopHeaders 统一处理；搜索/抓取不经过
-// 模型路由，因此在端点侧独立补齐，避免向国内站发送无 X-Device-Token 的 WorkBuddy 桌面头。
+// 模型路由，因此在端点侧独立补齐。保留 backendHeaders 设置的 Origin/Referer
+// 与 X-Client-ID，不套用模型请求的整套替换。
 func applyAgentToolHeaders(req *http.Request, auth *StoredAuth, prof *upstreamProfile) {
 	if prof == nil || prof.Key != "cn" {
 		return
 	}
-	for _, name := range []string{
-		"Origin", "Referer", "X-Client-ID", "X-Refresh-Token",
-		"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info",
-	} {
-		req.Header.Del(name)
-	}
 	for name, value := range map[string]string{
-		"User-Agent":          prof.ClientUA,
 		"X-Requested-With":    "XMLHttpRequest",
-		"X-Client-Version":    prof.ClientVer,
-		"X-Client-Platform":   "linux",
-		"X-Client-Product":    "CodeBuddy",
-		"X-Product":           prof.Product,
-		"X-IDE-Type":          "CLI",
-		"X-IDE-Name":          "CLI",
-		"X-IDE-Version":       prof.ClientVer,
-		"X-Private-Data":      "false",
+		"X-IDE-Type":          "WorkBuddy",
+		"X-IDE-Name":          "WorkBuddy",
+		"X-IDE-Version":       "5.8.3",
+		"X-Private-Data":      "true",
 		"X-Codebuddy-Request": "1",
 		"X-Agent-Intent":      "craft",
-		"X-Agent-Runtime":     "other",
-		"X-Agent-Type":        "main",
-		"X-Agent-Core":        "agent-cli",
-		"X-Feature-Module":    "cli_local",
 		"X-Agent-Purpose":     "conversation",
+		"X-Agent-Type":        "main",
 	} {
 		req.Header.Set(name, value)
 	}
@@ -348,16 +332,10 @@ func postAgentTool(r *http.Request, payload []byte, auth *StoredAuth, prof *upst
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, webSearchMaxBodyBytes))
 	if resp.StatusCode >= 400 {
-		if isAccountRestrictionPayload(raw) {
-			return nil, &webSearchSearchError{status: http.StatusForbidden, err: errUpstreamAccountRestricted}
+		if resp.StatusCode == http.StatusUnauthorized {
+			return nil, newWebSearchError(resp.StatusCode, "上游拒绝凭据（401），响应非 JSON")
 		}
-		callErr := newWebSearchError(resp.StatusCode, "上游状态码 %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 200))
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			callErr.err = fmt.Errorf("上游拒绝本次请求（HTTP %d）", resp.StatusCode)
-		}
-		callErr.authInvalid = isAuthFailure(resp.StatusCode, string(raw))
-		callErr.noFailover = parseRestrictionEnvelope(raw).usesCode()
-		return nil, callErr
+		return nil, newWebSearchError(resp.StatusCode, "上游状态码 %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 200))
 	}
 
 	var obj map[string]any
@@ -367,10 +345,7 @@ func postAgentTool(r *http.Request, payload []byte, auth *StoredAuth, prof *upst
 	// 上游成功响应没有 code 字段（实测：{"query":...,"type":...,"provider":...,"results":[...]}）；
 	// 只有业务错误才会带非 0 code（例如 15003 query is required）。因此不能要求 code 必须存在。
 	if code, present := webSearchUpstreamCode(obj); present && code != 0 {
-		if isAccountRestrictionPayload(raw) {
-			return nil, &webSearchSearchError{status: http.StatusForbidden, err: errUpstreamAccountRestricted}
-		}
-		return nil, &webSearchSearchError{status: http.StatusBadRequest, err: &webSearchUpstreamError{code: code, msg: webSearchUpstreamMessage(obj)}, authInvalid: isAuthFailure(resp.StatusCode, string(raw))}
+		return nil, &webSearchSearchError{status: http.StatusBadRequest, err: &webSearchUpstreamError{code: code, msg: webSearchUpstreamMessage(obj)}}
 	}
 	return obj, nil
 }
@@ -458,8 +433,9 @@ func webSearchPoolSize() int {
 type webToolCall func(acc *Account, auth *StoredAuth, prof *upstreamProfile) (map[string]any, *webSearchSearchError)
 
 // executeWebTool 复用常规账号池的轮询与故障处理执行一次搜索/抓取。
-// 429 标记账号冷却后换号；401/403 不单独作为停用依据。明确风控和业务错误停止换号。
-func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (map[string]any, *Account, *webSearchSearchError) {
+// 429 标记账号冷却后继续下一个账号；401 禁用账号后继续；403 只换账号不误禁用；
+// 其他错误保持原样返回，避免把请求参数错误当成账号故障反复重试。
+func executeWebTool(traceID, label string, call webToolCall) (map[string]any, *Account, *webSearchSearchError) {
 	poolSize := webSearchPoolSize()
 	if poolSize == 0 {
 		return nil, nil, nil
@@ -472,7 +448,7 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 			break
 		}
 		attempted[acc] = true
-		if err := ensureValidTokenFor(acc, traceID); err != nil {
+		if err := ensureValidTokenFor(acc); err != nil {
 			log.Printf("[%s] traceId=%s 阶段=凭据续期 账号=%s 结果=失败 原因=%s 业务影响=切换下一个账号", label, traceID, baseNameOf(acc), safeDebugError(err))
 			lastErr = newWebSearchError(http.StatusBadGateway, "账号凭据续期失败")
 			continue
@@ -490,16 +466,6 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 		}
 		lastErr = callErr
 		switch {
-		case errors.Is(callErr, errUpstreamAccountRestricted):
-			markAccountRestricted(r, acc, requestIDFor(r), "")
-			return nil, acc, callErr
-		case callErr.authInvalid:
-			markAccountLoginInvalid(acc, "上游确认登录失效，请重新登录", traceID)
-			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=确认登录失效 业务影响=停止调度并保留凭据，本请求尝试其他账号",
-				label, traceID, baseNameOf(acc), callErr.status)
-			continue
-		case callErr.noFailover:
-			return nil, acc, callErr
 		case callErr.status == http.StatusTooManyRequests:
 			until, ok := parseResetTime(callErr.Error())
 			if !ok {
@@ -508,9 +474,12 @@ func executeWebTool(r *http.Request, traceID, label string, call webToolCall) (m
 			markCooldown(acc, until, safeDebugError(callErr))
 			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=429 结果=冷却并切换 原因=%s", label, traceID, baseNameOf(acc), safeDebugError(callErr))
 			continue
-		case callErr.status == http.StatusUnauthorized || callErr.status == http.StatusForbidden:
-			log.Printf("[%s] traceId=%s 阶段=上游鉴权 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求尝试其他账号，凭据与调度状态不变",
-				label, traceID, baseNameOf(acc), callErr.status)
+		case callErr.status == http.StatusUnauthorized:
+			disableAccount(acc, fmt.Sprintf("搜索接口鉴权失败 (HTTP %d): %s", callErr.status, safeDebugError(callErr)))
+			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=401 结果=禁用并切换 原因=%s", label, traceID, baseNameOf(acc), safeDebugError(callErr))
+			continue
+		case callErr.status == http.StatusForbidden:
+			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=403 结果=切换下一个账号 原因=%s", label, traceID, baseNameOf(acc), safeDebugError(callErr))
 			continue
 		case callErr.status == 0 || (callErr.status >= 500 && callErr.status < 600):
 			log.Printf("[%s] traceId=%s 阶段=上游调用 账号=%s 状态码=%d 结果=临时故障并切换 原因=%s", label, traceID, baseNameOf(acc), callErr.status, safeDebugError(callErr))
@@ -534,15 +503,10 @@ func webSearchAccountSnapshot(acc *Account) (*StoredAuth, *upstreamProfile) {
 	return &auth, profileForEdition(auth.Edition)
 }
 
-func classifyWebSearchFailure(lastErr *webSearchSearchError) (int, string, string) {
-	lastStatus := lastErr.status
+func classifyWebSearchFailure(lastStatus int, lastErr error) (int, string, string) {
 	switch {
-	case errors.Is(lastErr, errUpstreamAccountRestricted):
-		return http.StatusForbidden, "account_restricted", errUpstreamAccountRestricted.Error()
-	case lastErr.authInvalid:
-		return http.StatusUnauthorized, "upstream_auth_failed", "上游确认登录失效，请重新登录账号"
 	case lastStatus == http.StatusUnauthorized:
-		return http.StatusUnauthorized, "upstream_rejected", "上游拒绝本次请求（401），未确认登录失效"
+		return http.StatusUnauthorized, "upstream_auth_failed", "上游拒绝当前凭据（401），请重新登录账号"
 	case lastStatus == http.StatusTooManyRequests:
 		return http.StatusTooManyRequests, "upstream_rate_limited", "上游限流（429），请稍后重试"
 	case lastStatus == http.StatusForbidden:

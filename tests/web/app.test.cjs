@@ -45,8 +45,7 @@ function fixture(fetchImpl = async () => response(200, {}), cookies = new Map(),
   const context = {
     document: {readyState: "loading", addEventListener() {}, getElementById: element, querySelectorAll: () => []},
     sessionStorage: storage(session), localStorage: storage(local),
-    window: {alert: message => alerts.push(message), confirm: () => true, addEventListener() {}, location: {protocol: "http:", reload() {}},
-      crypto: {getRandomValues(array) { for (let i = 0; i < array.length; i++) array[i] = (i * 31 + 7) & 255; return array; }}},
+    window: {alert: message => alerts.push(message), confirm: () => true, addEventListener() {}, location: {protocol: "http:", reload() {}}},
     TextEncoder, fetch: fetchImpl, setInterval: () => 1,
     setTimeout: (fn) => { timers.set(++timerID, fn); return timerID; },
     clearTimeout: id => timers.delete(id),
@@ -71,13 +70,12 @@ function fixture(fetchImpl = async () => response(200, {}), cookies = new Map(),
   source = source.replace(/\}\)\(\);\s*$/, `globalThis.review = {
     state, api, showAlert, hideAlert, togglePolicy, renderAccounts, renderModels, renderStatus, refreshActive,
     renderPoolHealth, renderAccountAlerts, bindAccountAlertTooltip, loadAccountAlerts, lockDashboard,
-    saveKey, saveAPISettings, renderSettings, addAPIKey, removeAPIKey, renderAPIKeyRows, toggleAPIKeyReveal,
-    generateAPIKeyValue, initializeAdmin, discoverSetup,
+    saveKey, saveAPISettings, initializeAdmin, discoverSetup,
     showConfigWarning, loadConfig, loadConfigEditor, saveConfigEditor, exitConfigEdit, setTab, lockDashboard,
     jsonHighlightHTML, renderConfigEditorHighlight,
     initListFilters, changeListFilter, reportRestoredListFilters,
     rateCell, rateKey, rateDetailHTML, ensureRateDetails, toggleRateDetail, restoreRateDetails
-    , renderStats, renderTasks, loadStats, changeStatsFilter, loadLogs, statsLineChart, statsComboChart, statsDuration, statsNumber, statsCredit
+    , renderStats, loadStats, changeStatsFilter, loadLogs, statsLineChart, statsComboChart, statsDuration, statsNumber, statsCredit
     , openAddAccount, startAddAccount, pollAddAccount, closeAddAccount, accountRowActions
     , initStatsFilter, writeStatsFilterCookie, readStatsFilterCookie, bindStatsChartHover
   };})();`);
@@ -342,14 +340,14 @@ test("已知零值显示0，未知额度仍显示横线", () => {
   const f = fixture();
   f.review.renderAccounts([{path: "fixture.json", state: "active", quotaKnown: true}]);
   let row = cells(f.element("accountsTable").innerHTML);
-  for (const i of [7, 8, 9, 12, 14]) assert.equal(row[i], "0");
-  assert.match(row[11], /待签|未签/, "签到列不应再显示免费模型数量");
-  assert.equal(row.length, 16, "账号表应为 16 列（已去掉刷新令牌到期）");
+  for (const i of [8, 9, 10, 13, 15]) assert.equal(row[i], "0");
+  assert.match(row[12], /待签|未签/, "签到列不应再显示免费模型数量");
+  assert.equal(row.length, 17, "账号表应为 17 列（含备注，已去掉刷新令牌到期）");
   const accountsPage = fs.readFileSync(path.join(projectRoot, "web/index.html"), "utf8");
   assert(!accountsPage.includes("刷新令牌到期"), "表头不应保留已删除的列");
   f.review.renderAccounts([{path: "fixture.json", state: "active", quotaKnown: false}]);
   row = cells(f.element("accountsTable").innerHTML);
-  for (const i of [7, 8, 9]) assert.equal(row[i], "-");
+  for (const i of [8, 9, 10]) assert.equal(row[i], "-");
   f.review.renderModels({models: [{id: "fixture-model"}]});
   assert.equal(cells(f.element("modelsTable").innerHTML)[4], "0");
   audit("零值展示通过", {unknown_quota_preserved: true});
@@ -360,13 +358,13 @@ test("企业不限量显示不限，已用保留小数；未知和有限额度�
   f.review.renderAccounts([{path: "enterprise.json", state: "active", quotaKnown: true,
     quotaUnlimited: true, quotaTotal: -1, quotaUsed: 12.5, quotaRemaining: -1, planLabel: "企业版"}]);
   let row = cells(f.element("accountsTable").innerHTML);
-  assert.equal(row[7], "不限");
-  assert.equal(row[8], "12.5");
-  assert.equal(row[9], "不限");
-  assert.equal(row[10], "企业版");
+  assert.equal(row[8], "不限");
+  assert.equal(row[9], "12.5");
+  assert.equal(row[10], "不限");
+  assert.equal(row[11], "企业版");
   f.review.renderAccounts([{path: "enterprise.json", state: "active", quotaKnown: false, quotaUnlimited: true}]);
   row = cells(f.element("accountsTable").innerHTML);
-  for (const i of [7, 8, 9]) assert.equal(row[i], "-");
+  for (const i of [8, 9, 10]) assert.equal(row[i], "-");
   audit("企业额度展示通过", {unlimited_distinct_from_unknown: true, fractional_used_preserved: true});
 });
 
@@ -379,15 +377,15 @@ test("账号池签到列展示北京时间当天状态，移除免费模型列�
     f.review.renderAccounts([{...account, checkin: {date: "2026-10-25", status,
       message: '<img src=x onerror="bad">', nextAt: Date.parse("2026-10-25T09:45:00+08:00") / 1000}}]);
     const row = cells(f.element("accountsTable").innerHTML);
-    assert.match(row[11], new RegExp(text));
+    assert.match(row[12], new RegExp(text));
     assert(!f.element("accountsTable").innerHTML.includes("987654"));
-    assert(row[11].includes("&lt;img") && !row[11].includes("<img"));
-    assert(row[11].includes("北京时间 2026-10-25"));
+    assert(row[12].includes("&lt;img") && !row[12].includes("<img"));
+    assert(row[12].includes("北京时间 2026-10-25"));
   }
   f.review.renderAccounts([{...account, edition: "intl", checkin: {date: "2026-10-25", status: "pending"}}]);
-  assert.match(cells(f.element("accountsTable").innerHTML)[11], />—</);
+  assert.match(cells(f.element("accountsTable").innerHTML)[12], />—</);
   f.review.renderAccounts([{...account, checkin: {date: "2026-10-25", status: "unsupported"}}]);
-  assert.match(cells(f.element("accountsTable").innerHTML)[11], />—</);
+  assert.match(cells(f.element("accountsTable").innerHTML)[12], />—</);
   const html = fs.readFileSync(path.join(projectRoot, "web/index.html"), "utf8");
   assert(html.includes("<th>签到</th>") && !html.includes("<th>免费模型</th>"));
   audit("账号池签到列通过", {beijing_day: true, statuses: 6, private_errors_escaped: true, free_model_column_removed: true});
@@ -398,7 +396,7 @@ test("北京时间跨日后不沿用昨日已签；错过今日窗口显示未�
     const f = fixture(undefined, new Map(), Date.parse(clock));
     f.review.renderAccounts([{path: "synthetic.json", state: "active",
       checkin: {date: "2026-10-24", status: "success", nextAt: 1900000000}}]);
-    const cell = cells(f.element("accountsTable").innerHTML)[11];
+    const cell = cells(f.element("accountsTable").innerHTML)[12];
     assert.match(cell, new RegExp(text));
     assert(!cell.includes("已签") && !cell.includes(" · 计划 "));
   }
@@ -456,7 +454,7 @@ test("首次初始化只弹窗一次，并使用返回的管理Key登录", async
       setups++;
       return response(201, {adminKey: key});
     }
-    if (route === "/admin/api/settings") return response(200, {apiKeyEnabled: false, apiKeyConfigured: false, apiKeys: [], apiPort: 8317, webPort: 8316});
+    if (route === "/admin/api/settings") return response(200, {apiKeyEnabled: false, apiKeyConfigured: false, apiPort: 8317, webPort: 8316});
     if (route === "/admin/api/status") return response(200, {gateway: {}, accounts: []});
     return response(204, {});
   });
@@ -469,80 +467,25 @@ test("首次初始化只弹窗一次，并使用返回的管理Key登录", async
   audit("初始化弹窗与登录通过", {key_length: key.length, saved_to_localStorage: false});
 });
 
-test("Key列表为空时阻止开启校验；关闭开关只提交开关本身", async () => {
+test("没有API Key时阻止开启；关闭开关可以保存", async () => {
   const calls = [];
   const f = fixture(async (route, options) => {
     calls.push({route, options});
-    if (route === "/admin/api/settings") return response(200, {apiKeyEnabled: false, apiKeyConfigured: false, apiKeys: [], apiKeyCount: 0});
+    if (route === "/admin/api/settings") return response(200, {apiKeyEnabled: false, apiKeyConfigured: false});
     return response(204, {});
   });
   f.review.state.apiKey = "synthetic-admin-key";
-  f.review.state.settings = {apiKeyConfigured: false, apiKeys: []};
+  f.review.state.settings = {apiKeyConfigured: false};
   f.element("apiKeyEnabled").checked = true;
   f.review.saveAPISettings();
   assert.equal(calls.filter(c => c.route === "/admin/api/settings").length, 0);
-  assert.match(f.element("alert").textContent, /必须至少添加一条/);
+  assert.match(f.element("alert").textContent, /必须输入/);
   f.element("apiKeyEnabled").checked = false;
-  await f.review.saveAPISettings();
+  f.review.saveAPISettings();
+  await new Promise(resolve => setImmediate(resolve));
   const saved = calls.find(c => c.route === "/admin/api/settings");
   assert.equal(JSON.parse(saved.options.body).apiKeyEnabled, false);
-  assert(!Object.prototype.hasOwnProperty.call(JSON.parse(saved.options.body), "apiKey"), "开关保存不应再提交 Key 值");
   audit("API鉴权开关表单通过");
-});
-
-test("模型Key列表：默认只显示掩码、点显示才取明文、删除最后一条提示关闭校验、可自动生成", async () => {
-  const revealed = "synthetic-revealed-model-key-01";
-  const created = "synthetic-generated-model-key-02";
-  const calls = [];
-  const oneKeyView = {apiKeyEnabled: true, apiKeyConfigured: true, apiKeyCount: 1, apiKeyMaxCount: 64,
-    apiKeys: [{id: "key-1", label: "笔记本", apiKeyMasked: "abc123****", createdAt: "2026-11-18T09:00:00Z"}]};
-  const emptyView = {apiKeyEnabled: false, apiKeyConfigured: false, apiKeyCount: 0, apiKeyMaxCount: 64, apiKeys: []};
-  const f = fixture(async (route, options) => {
-    calls.push({route, options});
-    if (route === "/admin/api/api-key-reveal") return response(200, {id: "key-1", label: "笔记本", apiKey: revealed});
-    if (route === "/admin/api/api-key-delete") return response(200,
-      {deleted: true, remaining: 0, apiKeyEnabled: false, settings: emptyView});
-    if (route === "/admin/api/api-key-create") return response(201,
-      {id: "key-2", label: "新设备", apiKey: created, apiKeyMasked: "synth****", generated: true, settings: oneKeyView});
-    return response(204, {});
-  });
-  f.review.state.apiKey = "synthetic-admin-key";
-  f.review.renderSettings(oneKeyView);
-  const tbody = f.element("apiKeyTable").querySelector("tbody");
-  assert.match(tbody.innerHTML, /abc123\*\*\*\*/, "列表默认只能显示掩码");
-  assert(!tbody.innerHTML.includes(revealed), "未点显示前不能出现明文");
-  assert.match(tbody.innerHTML, /data-reveal="key-1"/);
-  assert(f.element("apiKeyState").textContent.includes("已配置 1 条 Key"));
-
-  await f.review.toggleAPIKeyReveal("key-1");
-  assert(tbody.innerHTML.includes(revealed), "点显示后才取明文");
-  assert.match(tbody.innerHTML, /隐藏/, "显示后按钮应变为隐藏");
-  await f.review.toggleAPIKeyReveal("key-1");
-  assert.match(tbody.innerHTML, /abc123\*\*\*\*/, "再点一次应收起明文");
-  assert(![...f.session.values()].includes(revealed), "明文不能写进会话存储");
-  assert(![...f.local.values()].includes(revealed), "明文不能写进本地存储");
-
-  await f.review.removeAPIKey("key-1", "笔记本", true);
-  assert.match(f.element("alert").textContent, /先关闭.*并保存/);
-  assert(!calls.some(c => c.route === "/admin/api/api-key-delete"));
-  f.review.renderSettings({...oneKeyView, apiKeyEnabled: false});
-  await f.review.removeAPIKey("key-1", "笔记本", true);
-  assert.match(tbody.innerHTML, /colspan="4"/, "删除最后一条后应回到空列表提示");
-  assert.match(tbody.innerHTML, /还没有模型 API Key/);
-  assert.match(f.element("alert").textContent, /鉴权开关未改变/);
-
-  f.element("newAPIKeyLabel").value = "新设备";
-  await f.review.addAPIKey();
-  const createCall = calls.find(c => c.route === "/admin/api/api-key-create");
-  assert.equal(JSON.parse(createCall.options.body).label, "新设备");
-  assert.equal(JSON.parse(createCall.options.body).apiKey, "", "Key 值留空时应由服务端生成");
-  assert(f.alerts.some(message => message.includes(created)), "新增后应提示一次明文");
-  assert.equal(f.element("newAPIKeyValue").value, "", "提交后应清空输入框");
-
-  f.review.generateAPIKeyValue();
-  assert.match(f.element("newAPIKeyValue").value, /^[0-9a-f]{32}$/, "随机生成应为 32 位十六进制");
-  assert.equal(f.element("newAPIKeyValue").type, "text", "生成后应临时以明文展示，方便复制");
-  audit("模型Key列表交互通过", {masked_by_default: true, reveal_on_demand: true, last_key_warns: true});
 });
 
 const configContent = JSON.stringify({gateway: {adminKey: "synthetic-admin-key", apiKey: "synthetic-private-api-key"}, systemPrompt: {force: "synthetic-private-prompt"}}, null, 2);
@@ -557,7 +500,7 @@ function configFixture(fetchImpl) {
     }
     if (route.startsWith("/admin/api/config-edit?")) return response(200, {content: configContent, revision: "original-revision"});
     if (route === "/admin/api/config") return response(200, {exists: true, content: '{\n  "gateway": {"adminKey": "[REDACTED]", "apiPort": 8317},\n  "identity": {"responseRestore": false}\n}'});
-    if (route === "/admin/api/settings") return response(200, {apiKeyConfigured: true, apiKeys: [], apiPort: 8317, webPort: 8316});
+    if (route === "/admin/api/settings") return response(200, {apiKeyConfigured: true, apiPort: 8317, webPort: 8316});
     return response(200, {saved: true, adminKeyChanged: false, settings: {}});
   });
   f.review.state.apiKey = "synthetic-admin-key";
@@ -721,13 +664,6 @@ test("清空管理Key需要额外确认，取消不发起保存", async () => {
   assert.equal(f.calls.filter(c => c.route === "/admin/api/config-edit" && c.options.method === "POST").length, 0);
   assert.equal(f.element("configEditor").value, "{}");
   audit("管理Key清空额外确认通过");
-});
-
-test("登录失效优先于停用、额度和签到结果", () => {
-  const f = fixture();
-  f.review.renderAccounts([{path: "workbuddy4.json", state: "auth_invalid", schedulingEnabled: false,
-    quotaKnown: true, quotaRemaining: 0, checkin: {status: "failed"}}]);
-  assert.match(f.element("accountsTable").innerHTML, /class='badge danger'>登录失效</);
 });
 
 test("账号池筛选只保留可用且已开启调度的账号，取消后恢复全部", () => {
@@ -1379,22 +1315,6 @@ test("模型用量排名按服务端顺序渲染，并跟随账号选择", () =>
   audit("模型用量排名渲染通过", {server_order_kept: true, no_time_column: true, empty_state: true});
 });
 
-test("统计范围凭据只显示文件名，保留各统计档案的 ID", () => {
-  const f = fixture();
-  f.review.renderStats(statsPayload({account: "linux-account", accounts: [
-    {id: "linux-account", file: "/opt/workbuddy-gateway/workbuddy4.json", edition: "cn"},
-    {id: "windows-account", file: "C:\\gateway\\workbuddy5.json", edition: "intl"},
-    {id: "relative-account", file: "workbuddy4.json", edition: "cn"},
-  ]}));
-  const select = f.element("statsAccount");
-  assert.match(select.innerHTML, /value="linux-account" selected>workbuddy4\.json · 国内 · linux-/);
-  assert.match(select.innerHTML, /value="windows-account">workbuddy5\.json · 国际 · window/);
-  assert.match(select.innerHTML, /value="relative-account">workbuddy4\.json · 国内 · relati/);
-  assert.doesNotMatch(select.innerHTML, /[/\\]workbuddy[45]\.json/);
-  assert.equal(select.value, "linux-account");
-  audit("统计范围文件名显示通过", {directory_hidden: true, account_ids_kept: true});
-});
-
 // 回归：统计请求变慢或挂起时，状态轮询必须照常完成，不能被统计拖住。
 test("统计加载不阻塞状态轮询", async () => {
   let releaseStatus;
@@ -1857,8 +1777,6 @@ test("柱形与折线对齐：柱组中心落在同桶折线点的时间位置",
 
 test("账号池：添加账号表单复用登录流程，每行可删除凭据", async () => {
   const calls = [];
-  const deleteBodies = [];
-  const accountPath = "/app/data/workbuddy9.json";
   const f = fixture(async (url, options) => {
     const method = (options && options.method) || "GET";
     calls.push(method + " " + url);
@@ -1871,19 +1789,16 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
       return response(200, {id: "login-abc", status: "done", savedAs: "workbuddy4.json"});
     }
     if (url === "/admin/api/account-cancel") return response(200, {cancelled: true});
-    if (url === "/admin/api/account-delete") {
-      deleteBodies.push(JSON.parse(options.body));
-      return response(200, {deleted: "workbuddy9.json"});
-    }
+    if (url === "/admin/api/account-delete") return response(200, {deleted: "workbuddy9.json"});
     if (url === "/admin/api/status") return response(200, {gateway: {}, accounts: [], summary: {total: 0}});
     return response(200, {});
   });
   f.review.state.apiKey = "synthetic-admin";
   f.review.state.activeTab = "accounts";
 
-  f.review.renderAccounts([{path: accountPath, state: "active", schedulingEnabled: true, edition: "cn"}]);
+  f.review.renderAccounts([{path: "workbuddy9.json", state: "active", schedulingEnabled: true, edition: "cn"}]);
   const row = f.element("accountsTable").querySelector("tbody").innerHTML;
-  assert(row.includes('data-account-delete="' + accountPath + '"'), "删除按钮应保留账号行的完整路径");
+  assert(row.includes('data-account-delete="workbuddy9.json"'), "每行必须有删除按钮并带出凭据名");
 
   await f.review.openAddAccount();
   assert.equal(f.element("addFile").value, "workbuddy4.json");
@@ -1902,15 +1817,14 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   let asked = "";
   const originalConfirm = f.window.confirm;
   f.window.confirm = function (msg) { asked = msg; return true; };
-  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => accountPath})}});
+  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => "workbuddy9.json"})}});
   f.window.confirm = originalConfirm;
   assert.match(asked, /workbuddy9\.json/, "删除前必须确认并指名凭据");
   assert(calls.indexOf("POST /admin/api/account-delete") > -1, "确认后必须提交删除请求");
-  assert.deepEqual(deleteBodies, [{file: accountPath}], "请求必须按选中的完整路径定位凭据");
 
   const deletesBefore = calls.filter(c => c === "POST /admin/api/account-delete").length;
   f.window.confirm = function () { return false; };
-  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => accountPath})}});
+  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => "workbuddy9.json"})}});
   f.window.confirm = originalConfirm;
   assert.equal(calls.filter(c => c === "POST /admin/api/account-delete").length, deletesBefore,
     "取消确认时不能提交删除");
@@ -2020,58 +1934,4 @@ test("告警条目排成一行且不再有日志跳转；统计范围可按站�
   assert(meta.includes('target="_blank"'), "必须在新标签页打开");
   assert(meta.includes('rel="noreferrer"'), "必须带 rel=noreferrer");
   audit("告警行重排与站点筛选通过", {jump_removed: true, site_scope: true, chip_link: true});
-});
-
-test("登录态切换：未登录独立卡片、已登录显示退出；后台隐藏标签页暂停轮询；定时任务与日志增量防抖", async () => {
-  let calls = [];
-  const f = fixture(async (url) => {
-    calls.push(url);
-    if (url === "/admin/api/setup") return response(200, {setupRequired: false, canInitialize: true});
-    if (url === "/admin/api/settings") return response(200, {apiKeyEnabled: true, apiKeyConfigured: true, apiKeys: [], apiPort: 8317, webPort: 8316});
-    if (url === "/admin/api/status") return response(200, {gateway: {version: "1.14.47", listen: "127.0.0.1:8317"}, updatedAt: 1791980005, accounts: [], models: []});
-    if (url.startsWith("/admin/api/logs?")) return response(200, {files: [{name: "gateway-2026-11-18.log"}], file: "gateway-2026-11-18.log", lines: ["l1", "l2"]});
-    return response(204, {});
-  });
-  await f.review.discoverSetup();
-  assert(!f.element("loginPanel").classList.contains("hidden"), "未登录且已初始化时应展示独立登录卡片");
-  assert(f.element("logout").classList.contains("hidden"), "未登录不应常驻退出按钮");
-
-  f.element("apiKey").value = "synthetic-admin-key";
-  await f.review.saveKey();
-  assert(f.element("loginPanel").classList.contains("hidden"), "登录成功后隐藏登录卡片");
-  assert(!f.element("logout").classList.contains("hidden"), "登录成功后显示退出按钮");
-
-  // 标签页隐藏时暂停后台轮询，避免白白消耗内存和 CPU。
-  await new Promise(resolve => setImmediate(resolve));
-  calls = [];
-  f.document.hidden = true;
-  await f.review.refreshActive();
-  assert.equal(calls.filter(u => u !== "/admin/api/client-events").length, 0, "隐藏标签页不应发起后台数据轮询");
-  f.document.hidden = false;
-
-  // 日志内容不变时不覆盖用户阅读滚动位置。
-  f.element("logLines").value = "200";
-  await f.review.loadLogs(true);
-  const logBox = f.element("logBox");
-  logBox.scrollTop = 88;
-  await f.review.loadLogs(false);
-  assert.equal(logBox.scrollTop, 88, "日志未变化时应保留滚动条位置");
-
-  // 定时任务表带稳定 data-row-key，支持局部按行更新。
-  f.review.renderTasks({timezone: "CST +08:00", generatedAt: 1791980005, tasks: [
-    {id: "config_reload", name: "配置热加载", enabled: true, schedule: "每1秒", status: "success", detail: "正常"}
-  ]});
-  assert.match(f.element("tasksTable").querySelector("tbody").innerHTML, /data-row-key=['"]config_reload['"]/);
-  audit("登录态与后台节流验证通过", {login_card: true, hidden_tab_paused: true, log_scroll_preserved: true});
-});
-
-test("主动续期结果明确标记为重启前，启动补跑独立显示", () => {
-  const f = fixture();
-  f.review.renderTasks({truncated: true, tasks: [
-    {id: "keepalive", name: "主动续期保活", enabled: true, status: "partial", lastRunAt: 1791980000, previousProcess: true},
-    {id: "keepalive_catchup", name: "启动续期补跑", enabled: true, status: "skipped", lastRunAt: 1791980080}
-  ]});
-  const html = f.element("tasksTable").querySelector("tbody").innerHTML;
-  assert.match(html, /重启前[\s\S]*部分失败[\s\S]*启动续期补跑[\s\S]*跳过/);
-  assert.match(f.element("tasksInfo").textContent, /缺失记录不代表未执行/);
 });

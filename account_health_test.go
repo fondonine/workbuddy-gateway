@@ -25,8 +25,10 @@ func TestAccountHealthPercentage(t *testing.T) {
 	}{
 		{"empty", nil, false, "empty", nil},
 		{"all_ok", []accountSnapshot{{State: "active"}, {State: "active"}}, false, "healthy", float64p(100)},
-		{"paused_in_denominator", []accountSnapshot{{State: "active"}, {State: "active", SchedulingEnabled: &off}}, false, "degraded", float64p(50)},
-		{"no_available", []accountSnapshot{{State: "expired"}, {State: "auth_invalid"}, {State: "disabled"}}, false, "unavailable", float64p(0)},
+		{"paused_excluded", []accountSnapshot{{State: "active"}, {State: "active", SchedulingEnabled: &off}}, false, "healthy", float64p(100)},
+		{"paused_failure_excluded", []accountSnapshot{{State: "active"}, {State: "expired", SchedulingEnabled: &off}}, false, "healthy", float64p(100)},
+		{"all_paused", []accountSnapshot{{State: "active", SchedulingEnabled: &off}}, false, "no_enabled", nil},
+		{"no_available", []accountSnapshot{{State: "expired"}, {State: "disabled"}}, false, "unavailable", float64p(0)},
 		{"unknown_not_healthy", []accountSnapshot{{State: "unrecognized"}, {State: "active"}}, false, "degraded", float64p(50)},
 		{"stale_not_100", []accountSnapshot{{State: "active"}}, true, "unknown", nil},
 	} {
@@ -55,7 +57,6 @@ func TestAccountAlertParsesKnownLogsOnly(t *testing.T) {
 		{"[Quota] traceId=x 账号 a.json 额度查询成功，总额度=0；账号已冻结调度，等待额度恢复", "paid_exhausted", "a.json"},
 		{"[Quota] traceId=x 账号 a.json 企业额度计算=limitNum 100 - credit 100；分配额度已用完，收费模型暂停调度", "paid_exhausted", "a.json"},
 		{"[Auth] 账号 a.json 判定登录态失效，已停止调度并写入失效标记", "disabled", "a.json"},
-		{"[Auth] 账号 a.json 登录失效，已立即停止调度；凭据文件保留", "auth_invalid", "a.json"},
 		{`[管理开关] traceId=x 结果=成功 类型=account 目标="a b.json" 启用=false 说明=配置已保存`, "paused", "a b.json"},
 		{"[Quota] traceId=x 账号 a.json 查询额度失败，保留上一次数据", "", ""},
 		{"[Auth] 账号 a.json Token 需要续期，开始调用上游刷新接口", "", ""},
@@ -91,8 +92,8 @@ func TestAccountAlertMarksTrackTransitionsWithoutFlooding(t *testing.T) {
 	off := false
 	now := time.Now().Unix()
 	rows := []accountSnapshot{{Path: "a.json", State: "expired", SchedulingEnabled: &off, DisabledReason: "Bearer never-emit-raw"}}
-	marks := recordAccountAlertMarks(rows, now, "alert-test")
-	recordAccountAlertMarks(rows, now+1, "alert-test")
+	marks := recordAccountAlertMarks(rows, now)
+	recordAccountAlertMarks(rows, now+1)
 	if got := strings.Count(audit.String(), "[账号状态]"); got != 2 {
 		t.Fatalf("状态没变化时不应重复写日志，实际写了 %d 条", got)
 	}
@@ -107,7 +108,7 @@ func TestAccountAlertMarksTrackTransitionsWithoutFlooding(t *testing.T) {
 		}
 	}
 	// 重复快照必须沿用同一份标记：时间不刷新，定位符也不能丢。
-	if again := recordAccountAlertMarks(rows, now+9, "alert-test"); len(again["a.json"]) == 0 {
+	if again := recordAccountAlertMarks(rows, now+9); len(again["a.json"]) == 0 {
 		t.Fatal("重复快照不应丢掉告警标记")
 	} else {
 		for _, mark := range again["a.json"] {
@@ -120,7 +121,7 @@ func TestAccountAlertMarksTrackTransitionsWithoutFlooding(t *testing.T) {
 		t.Fatalf("快照标记应包含当前全部异常类别: %+v", marks)
 	}
 	rows[0].State, rows[0].SchedulingEnabled = "active", nil
-	if after := recordAccountAlertMarks(rows, now+2, "alert-test"); len(after["a.json"]) != 0 {
+	if after := recordAccountAlertMarks(rows, now+2); len(after["a.json"]) != 0 {
 		t.Fatalf("恢复后不应再保留告警标记: %+v", after)
 	}
 	if !strings.Contains(audit.String(), `"state":"active"`) {

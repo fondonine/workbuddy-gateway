@@ -3,7 +3,6 @@
 
   var KEY_STORAGE = "wb_gateway_admin_key";
   var POLL_MS = 3000;
-  var EVENT_FLUSH_MS = 250;
   var LIST_FILTERS = [
     {kind: "accounts", id: "onlyUsableAccounts", cookie: "gateway_accounts_only_usable",
       route: "/admin/api/status", statusID: "accountFilterStatus"},
@@ -29,8 +28,6 @@
     logSettingsVersion: 0,
     settingsLoadVersion: 0,
     tasksLastPoll: 0,
-    logsLastPoll: 0,
-    logsSignature: "",
     configMode: "preview",
     configPending: false,
     configVersion: 0,
@@ -56,7 +53,16 @@
     addAccountPoll: 0,
     addAccountDeadline: 0,
     statsAccount: "",
-    statsDatesTouched: false
+    statsDatesTouched: false,
+    dailyPending: false,
+    dailyVersion: 0,
+    dailyLastPoll: 0,
+    lastDailyStats: null,
+    dailyRenderKey: "",
+    dailyScope: "",
+    dailyDatesTouched: false,
+    dailyMetric: "tokens",
+    dailyDimension: "account"
   };
 
   function $(id) { return document.getElementById(id); }
@@ -196,74 +202,23 @@
     return "web-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
   }
 
-  var pendingUIEvents = [];
-  var uiEventTimer = null;
-
-  function flushUIEvents() {
-    if (uiEventTimer !== null) {
-      clearTimeout(uiEventTimer);
-      uiEventTimer = null;
-    }
-    if (!pendingUIEvents.length || !state.apiKey) {
-      pendingUIEvents = [];
-      return;
-    }
-    var batch = pendingUIEvents.slice(0, 32);
-    pendingUIEvents = pendingUIEvents.slice(32);
-    var trace = batch[0].trace;
-    var body = batch.length === 1 ? batch[0].record : {events: batch.map(function (item) { return item.record; })};
-    fetch("/admin/api/client-events", {
-      method: "POST",
-      headers: {"Authorization": "Bearer " + state.apiKey, "Content-Type": "application/json",
-        "X-Workbuddy-Admin": "1", "X-Trace-ID": trace},
-      body: JSON.stringify(body)
-    }).catch(function () { /* 原请求失败仍由服务端审计记录，不递归发送失败事件。 */ });
-    if (pendingUIEvents.length) {
-      uiEventTimer = setTimeout(flushUIEvents, EVENT_FLUSH_MS);
-    }
-  }
-
   function reportUIEvent(event, path, status, trace, enabled) {
     if (!state.apiKey || path === "/admin/api/setup") return;
     var record = {event: event, route: path.split("?")[0], status: status};
     if (typeof enabled === "boolean") record.enabled = enabled;
-    if (!pendingUIEvents.length) {
-      pendingUIEvents.push({trace: trace, record: record});
-      flushUIEvents();
-      return;
-    }
-    if (pendingUIEvents[0].trace === trace && pendingUIEvents.length < 32) {
-      pendingUIEvents.push({trace: trace, record: record});
-      if (uiEventTimer === null) uiEventTimer = setTimeout(flushUIEvents, EVENT_FLUSH_MS);
-      return;
-    }
-    flushUIEvents();
-    pendingUIEvents.push({trace: trace, record: record});
-    flushUIEvents();
-  }
-
-  function syncAuthBar(loggedIn) {
-    var logoutBtn = $("logout");
-    if (logoutBtn) logoutBtn.classList.toggle("hidden", !loggedIn);
-    if ($("loginPanel") && loggedIn) $("loginPanel").classList.add("hidden");
+    fetch("/admin/api/client-events", {
+      method: "POST",
+      headers: {"Authorization": "Bearer " + state.apiKey, "Content-Type": "application/json",
+        "X-Workbuddy-Admin": "1", "X-Trace-ID": trace},
+      body: JSON.stringify(record)
+    }).catch(function () { /* 原请求失败仍由服务端审计记录，不递归发送失败事件。 */ });
   }
 
   function lockDashboard() {
-    pendingUIEvents = [];
-    if (uiEventTimer !== null) {
-      clearTimeout(uiEventTimer);
-      uiEventTimer = null;
-    }
-    syncAuthBar(false);
     resetConfigEditor();
     state.tasksLastPoll = 0;
-    state.logsLastPoll = 0;
-    state.logsSignature = "";
     $("tabs").classList.add("hidden");
     $("dashboard").classList.add("hidden");
-    if ($("loginPanel") && $("setupPanel") && $("setupPanel").classList.contains("hidden")) {
-      $("loginPanel").classList.remove("hidden");
-    }
     state.lastStatus = null;
     state.lastModels = null;
     state.rateDetails = null;
@@ -281,7 +236,6 @@
     ["usageSummary", "usageChart", "latencyChart", "statsInfo", "statsRange"].forEach(function (id) {
       $(id).textContent = "";
       $(id)._sourceHTML = "";
-      $(id)._chartModel = null;
     });
     if ($("latencyLegend")) {
       $("latencyLegend").textContent = "";
@@ -291,6 +245,24 @@
     $("statsAccount")._sourceHTML = "";
     $("statsTable").querySelector("tbody").innerHTML = "";
     $("statsTable").querySelector("tbody")._sourceHTML = "";
+    state.dailyVersion++;
+    state.dailyLastPoll = 0;
+    state.lastDailyStats = null;
+    state.dailyScope = "";
+    state.dailyDatesTouched = false;
+    state.dailyMetric = "tokens";
+    state.dailyDimension = "account";
+    $("dailyRange").textContent = "";
+    $("dailyInfo").textContent = "等待统计";
+    $("dailyStart").value = "";
+    $("dailyEnd").value = "";
+    $("dailyMetric").value = "tokens";
+    $("dailyDimension").value = "account";
+    $("dailyChart").innerHTML = "";
+    $("dailyScope").innerHTML = '<option value="">全局 · 全部账号</option>';
+    $("dailyScope")._sourceHTML = "";
+    $("dailyTable").querySelector("tbody").innerHTML = "";
+    $("dailyTable").querySelector("tbody")._sourceHTML = "";
     state.accountAlertsGeneration++;
     state.accountAlertsLastPoll = 0;
     state.lastAccountAlerts = null;
@@ -380,7 +352,8 @@
     $("poolHealthBar").style.width = known ? p + "%" : "0%";
     $("poolHealthBar").className = stateClass;
     $("poolHealthStatus").textContent = data.stale ? "快照过旧 · 健康度待确认" :
-      h.state === "empty" ? "未加载账号 · 暂无健康度" : !known ? "健康度待确认" :
+      h.state === "empty" ? "未加载账号 · 暂无健康度" :
+      h.state === "no_enabled" ? "没有已启用的账号 · 暂无健康度" : !known ? "健康度待确认" :
       p === 100 ? "账号池全部可用" : p === 0 ? "账号池当前不可用，请查看告警" : "账号池部分受限，请查看告警";
   }
 
@@ -591,8 +564,7 @@
     var yLeft = function (v) { return top + plotH * (1 - v / leftMax); };
     var yRight = function (v) { return top + plotH * (1 - v / rightMax); };
     var out = '<div class="chart-canvas"><svg viewBox="0 0 ' + width + ' ' + height + '" role="img" aria-label="' + esc(title) +
-      '" data-chart-model="' + esc(JSON.stringify({width: width, height: height, left: left, top: top, plotW: plotW, plotH: plotH, count: buckets.length})) +
-      '"><title>' + esc(title) + '</title>';
+      '" data-chart-model=""><title>' + esc(title) + '</title>';
     for (var n = 0; n <= 4; n++) {
       var yy = top + plotH * n / 4;
       out += '<line class="chart-grid" x1="' + left + '" y1="' + yy + '" x2="' + (width - right) + '" y2="' + yy + '"/>' +
@@ -712,24 +684,16 @@
     out += '</g><rect class="chart-hover-area" x="' + left + '" y="' + top + '" width="' + plotW + '" height="' + plotH +
       '" fill="transparent" pointer-events="all"/>';
     out += '</svg><div class="chart-tooltip" hidden></div></div>';
-    lastBuiltChartModel = model;
-    if (buckets.length <= 96) {
-      return out.replace(/data-chart-model="[^"]*"/, 'data-chart-model="' + esc(JSON.stringify(model)) + '"');
-    }
-    return out;
+    return out.replace('data-chart-model=""', 'data-chart-model="' + esc(JSON.stringify(model)) + '"');
   }
-
-  var lastBuiltChartModel = null;
 
   function bindStatsChartHover(container) {
     if (!container || !container.querySelector) return;
     var svg = container.querySelector("svg");
     var tooltip = container.querySelector(".chart-tooltip");
     if (!svg || !tooltip || !svg.getAttribute) return;
-    var model = container._chartModel || null;
-    if (!model) {
-      try { model = JSON.parse(svg.getAttribute("data-chart-model") || "{}"); } catch (_) { return; }
-    }
+    var model;
+    try { model = JSON.parse(svg.getAttribute("data-chart-model") || "{}"); } catch (_) { return; }
     if (!model.buckets || !model.buckets.length) return;
     var area = svg.querySelector(".chart-hover-area");
     var cross = svg.querySelector(".chart-crosshair");
@@ -950,36 +914,9 @@
   function renderStatsChart(id, buckets, opts) {
     var el = $(id);
     if (!el) return;
-    lastBuiltChartModel = null;
+    statsChartControllers = statsChartControllers.filter(function (c) { return c.id !== id; });
     el.innerHTML = statsComboChart(buckets, opts);
-    el._chartModel = lastBuiltChartModel;
-    lastBuiltChartModel = null;
     bindStatsChartHover(el);
-  }
-
-  function computeStatsRenderKey(data, accountChoice, chartWidth, chartNow) {
-    var rows = data.buckets || [];
-    var firstStart = rows.length ? rows[0].start : 0;
-    var lastStart = rows.length ? rows[rows.length - 1].start : 0;
-    var futureCount = 0;
-    for (var i = 0; i < rows.length; i++) {
-      if (statsBucketIsFuture(rows[i], chartNow)) futureCount++;
-    }
-    // Server-cached responses carry an explicit dataRevision; synthetic or legacy
-    // payloads without dataRevision fall back to structural digest so in-place test
-    // mutations are never skipped.
-    if (data.dataRevision !== undefined && data.dataRevision !== null && Number(data.dataRevision) > 0) {
-      return [
-        "rev", data.dataRevision, data.period || "", data.start || "", data.end || "",
-        data.account || "", data.site || "", accountChoice || "", chartWidth,
-        rows.length, firstStart, lastStart, futureCount
-      ].join("|");
-    }
-    var payload = {};
-    Object.keys(data).forEach(function (key) {
-      if (key !== "serverTime" && key !== "storage") payload[key] = data[key];
-    });
-    return JSON.stringify([payload, accountChoice, chartWidth, futureCount, firstStart, lastStart]);
   }
 
   function renderStats(data) {
@@ -991,7 +928,14 @@
     };
     var chartWidth = Math.min(chartBox("usageChart").w, chartBox("latencyChart").w);
     var chartNow = statsChartNow(data.serverTime);
-    var renderKey = computeStatsRenderKey(data, state.statsAccount, chartWidth, chartNow);
+    var payload = {};
+    Object.keys(data).forEach(function (key) {
+      if (key !== "serverTime" && key !== "storage") payload[key] = data[key];
+    });
+    // A changing server clock alone is not new chart data. Still redraw at a
+    // future-bucket boundary, on a filter change, or when the viewport changes.
+    var renderKey = JSON.stringify([payload, state.statsAccount, chartWidth,
+      rows.map(function (row) { return statsBucketIsFuture(row, chartNow); })]);
     $("statsInfo").textContent = store.message || "";
     if (renderKey === state.statsRenderKey) return;
     var currentTTFT = data.ttftMetric === "first_token_v2";
@@ -1006,8 +950,7 @@
     setHTMLIfChanged($("statsAccount"), scopeOption("", "全局 · 全部账号") +
       scopeOption("site:intl", "国际站 · 全部国际账号") + scopeOption("site:cn", "国内站 · 全部国内账号") +
       (data.accounts || []).map(function (a) {
-        var fileName = a.file.split(/[\\/]/).pop();
-        return scopeOption(a.id, fileName + " · " + (a.edition === "intl" ? "国际" : "国内") + " · " + a.id.slice(0, 6));
+        return scopeOption(a.id, a.file + " · " + (a.edition === "intl" ? "国际" : "国内") + " · " + a.id.slice(0, 6));
       }).join(""));
     if (!siteScope && !(data.accounts || []).some(function (a) { return a.id === choice; })) choice = "";
     $("statsAccount").value = choice;
@@ -1089,6 +1032,198 @@
     state.statsRenderKey = renderKey;
   }
 
+  function dailyRowsHTML(rows) {
+    var groups = [];
+    rows.forEach(function (row) {
+      var key = row.day + "\u0000" + row.account + "\u0000" + row.edition;
+      var group = groups.length ? groups[groups.length - 1] : null;
+      if (!group || group.key !== key) {
+        group = {key: key, day: row.day, account: row.account, edition: row.edition, rows: []};
+        groups.push(group);
+      }
+      group.rows.push(row);
+    });
+    var html = [];
+    groups.forEach(function (group) {
+      var total = {requests: 0, tokens: 0, inputTokens: 0, outputTokens: 0, credits: 0, tokenSamples: 0, creditSamples: 0};
+      var edition = group.edition === "intl" ? "国际" : (group.edition === "cn" ? "国内" : (group.edition || "—"));
+      var span = group.rows.length;
+      group.rows.forEach(function (row, index) {
+        total.requests += row.requests || 0;
+        total.tokens += row.tokens || 0;
+        total.inputTokens += row.inputTokens || 0;
+        total.outputTokens += row.outputTokens || 0;
+        total.credits += row.credits || 0;
+        total.tokenSamples += row.tokenSamples || 0;
+        total.creditSamples += row.creditSamples || 0;
+        var cells = "";
+        if (index === 0) {
+          cells = "<td class='mono' rowspan='" + span + "'>" + esc(group.day) + "</td>" +
+            "<td class='mono' rowspan='" + span + "'>" + esc(group.account) + "</td>" +
+            "<td rowspan='" + span + "'>" + esc(edition) + "</td>";
+        }
+        cells += "<td class='mono'>" + esc(row.model) + "</td><td>" + esc(statsNumber(row.requests)) + "</td><td>" +
+          esc(row.tokenSamples ? statsNumber(row.tokens) : "—") + "</td><td>" +
+          esc(row.tokenSamples ? statsNumber(row.inputTokens) + " / " + statsNumber(row.outputTokens) : "—") + "</td><td>" +
+          esc(row.creditSamples ? statsCredit(row.credits) : "—") + "</td>";
+        html.push("<tr>" + cells + "</tr>");
+      });
+      html.push("<tr class='daily-total-row'><td colspan='3'>本组小计</td><td>小计</td><td>" +
+        esc(statsNumber(total.requests)) + "</td><td>" +
+        esc(total.tokenSamples ? statsNumber(total.tokens) : "—") + "</td><td>" +
+        esc(total.tokenSamples ? statsNumber(total.inputTokens) + " / " + statsNumber(total.outputTokens) : "—") + "</td><td>" +
+        esc(total.creditSamples ? statsCredit(total.credits) : "—") + "</td></tr>");
+    });
+    return html.length ? html.join("") : '<tr><td colspan="8" class="empty">所选范围没有每日账号用量记录</td></tr>';
+  }
+
+  function renderDailyChart(data, rows) {
+    var metric = state.dailyMetric || "tokens";
+    var dimension = state.dailyDimension || "account";
+    var totals = {};
+    rows.forEach(function (row) {
+      var name = dimension === "model" ? (row.model || "未知模型") :
+        (row.account + (row.edition === "intl" ? " · 国际" :
+          (row.edition && row.edition !== "cn" ? " · " + row.edition : "")));
+      var value = metric === "credits" ? (row.creditSamples ? row.credits : 0) :
+        (metric === "requests" ? (row.requests || 0) : (row.tokenSamples ? row.tokens : 0));
+      if (value > 0) totals[name] = (totals[name] || 0) + value;
+    });
+    var entries = Object.keys(totals).map(function (name) {
+      return {label: name, value: totals[name]};
+    }).filter(function (item) {
+      return item.value > 0;
+    }).sort(function (a, b) {
+      return b.value - a.value || a.label.localeCompare(b.label);
+    });
+    if (!entries.length) {
+      setHTMLIfChanged($("dailyChart"), '<p class="stats-empty">所选范围暂无可用于饼图的样本</p>');
+      return;
+    }
+    if (entries.length > 8) {
+      var other = entries.slice(7).reduce(function (sum, item) { return sum + item.value; }, 0);
+      entries = entries.slice(0, 7).concat([{label: "其他", value: other}]);
+    }
+    entries.forEach(function (item, i) { item.color = "m" + (i % 8); });
+    var total = entries.reduce(function (sum, item) { return sum + item.value; }, 0);
+    var metricLabel = metric === "credits" ? "积分" : (metric === "requests" ? "请求数" : "总 Token");
+    var fullFormat = metric === "credits" ? statsCredit : statsNumber;
+    var centerValue = metric === "tokens" ?
+      (total >= 1000000000 ? (total / 1000000000).toFixed(2) + "B" :
+        (total >= 1000000 ? (total / 1000000).toFixed(1) + "M" : statsNumber(total))) :
+      (metric === "credits" && total >= 10000 ? (total / 1000).toFixed(1) + "K" : fullFormat(total));
+    var radius = 82, cx = 110, cy = 110, stroke = 30, circumference = 2 * Math.PI * radius;
+    var slices = "";
+    if (entries.length === 1) {
+      var onlyTitle = entries[0].label + "：" + fullFormat(entries[0].value) + "（100.0%）";
+      slices = '<circle class="daily-pie-slice ' + entries[0].color + '" cx="' + cx + '" cy="' + cy +
+        '" r="' + radius + '" fill="none" stroke-width="' + stroke + '" stroke-dasharray="' +
+        circumference.toFixed(2) + ' 0"><title>' + esc(onlyTitle) + "</title></circle>";
+    } else {
+      var offset = 0;
+      entries.forEach(function (item) {
+        var length = circumference * item.value / total;
+        var title = item.label + "：" + fullFormat(item.value) + "（" + (item.value / total * 100).toFixed(1) + "%）";
+        slices += '<circle class="daily-pie-slice ' + item.color + '" cx="' + cx + '" cy="' + cy +
+          '" r="' + radius + '" fill="none" stroke-width="' + stroke + '" stroke-dasharray="' +
+          length.toFixed(2) + " " + (circumference - length).toFixed(2) + '" stroke-dashoffset="' +
+          (-offset).toFixed(2) + '" transform="rotate(-90 ' + cx + " " + cy + ')"><title>' + esc(title) + "</title></circle>";
+        offset += length;
+      });
+    }
+    var svg = '<svg viewBox="0 0 220 220" role="img" aria-label="' +
+      esc("每日用量构成 · " + metricLabel) + '">' +
+      '<circle class="daily-pie-track" cx="' + cx + '" cy="' + cy + '" r="' + radius +
+      '" fill="none" stroke-width="' + stroke + '"></circle>' + slices +
+      '<text class="daily-pie-total" x="110" y="105" text-anchor="middle">' + esc(centerValue) + "</text>" +
+      '<text class="daily-pie-caption" x="110" y="125" text-anchor="middle">' + esc(metricLabel) + "</text></svg>";
+    var legend = entries.map(function (item) {
+      return '<div class="daily-pie-row"><i class="series-dot ' + item.color + '"></i>' +
+        '<span class="daily-pie-name" title="' + esc(item.label) + '">' + esc(item.label) + "</span>" +
+        '<span class="daily-pie-value">' + esc(fullFormat(item.value)) + " · " +
+        (item.value / total * 100).toFixed(1) + "%</span></div>";
+    }).join("");
+    setHTMLIfChanged($("dailyChart"), '<div class="daily-pie">' + svg + '</div><div class="daily-pie-legend">' + legend + "</div>");
+  }
+
+  function renderDaily(data) {
+    state.lastDailyStats = data;
+    var rows = data.dailyAccounts || [], s = data.summary || {}, store = data.storage || {};
+    var count = typeof data.dailyRowCount === "number" ? data.dailyRowCount : rows.length;
+    $("dailyRange").textContent = data.start + " → " + data.end + " · " + count + " 条";
+    var choice = state.dailyScope || data.account || "";
+    var siteScope = choice === "site:cn" || choice === "site:intl";
+    var scopeOption = function (value, label) {
+      return '<option value="' + esc(value) + '"' + (value === choice ? " selected" : "") + '>' + esc(label) + "</option>";
+    };
+    setHTMLIfChanged($("dailyScope"), scopeOption("", "全局 · 全部账号") +
+      scopeOption("site:intl", "国际站 · 全部国际账号") + scopeOption("site:cn", "国内站 · 全部国内账号") +
+      (data.accounts || []).map(function (a) {
+        return scopeOption(a.id, a.file + " · " + (a.edition === "intl" ? "国际" : "国内") + " · " + a.id.slice(0, 6));
+      }).join(""));
+    if (!siteScope && !(data.accounts || []).some(function (a) { return a.id === choice; })) choice = "";
+    $("dailyScope").value = choice;
+    state.dailyScope = choice;
+    if (document.activeElement !== $("dailyStart")) $("dailyStart").value = data.start;
+    if (document.activeElement !== $("dailyEnd")) $("dailyEnd").value = data.end;
+    var parts = ["合计 " + statsNumber(s.requests || 0) + " 次调用",
+      s.tokenSamples ? "Token " + statsNumber(s.tokens) : "Token —（无样本）",
+      s.creditSamples ? "积分 " + statsCredit(s.credits) : "积分 —（无样本）"];
+    if (data.dailyTruncated) parts.push("共 " + count + " 条，仅显示最近 " + rows.length + " 条，请缩小日期范围");
+    $("dailyInfo").textContent = (store.message ? store.message + " · " : "") + parts.join(" · ");
+    $("dailyMetric").value = state.dailyMetric;
+    $("dailyDimension").value = state.dailyDimension;
+    renderDailyChart(data, rows);
+    setHTMLIfChanged($("dailyTable").querySelector("tbody"), dailyRowsHTML(rows));
+  }
+
+  function loadDaily(force) {
+    if (!state.apiKey || state.dailyPending || (!force && Date.now() - state.dailyLastPoll < 10000)) return Promise.resolve();
+    state.dailyPending = true;
+    var version = state.dailyVersion, key = state.apiKey;
+    var params = ["period=day"];
+    var scope = state.dailyScope || "";
+    if (scope.indexOf("site:") === 0) params.push("site=" + encodeURIComponent(scope.slice(5)));
+    else if (scope) params.push("account=" + encodeURIComponent(scope));
+    if (state.dailyDatesTouched) {
+      ["start", "end"].forEach(function (field) {
+        var value = $(field === "start" ? "dailyStart" : "dailyEnd").value;
+        if (value) params.push(field + "=" + encodeURIComponent(value));
+      });
+    }
+    if (!state.lastDailyStats) $("dailyInfo").textContent = "正在读取每日用量…";
+    return api("/admin/api/stats?" + params.join("&")).then(function (data) {
+      if (version !== state.dailyVersion || key !== state.apiKey) return;
+      renderDaily(data);
+      state.dailyLastPoll = Date.now();
+    }).catch(function (err) {
+      if (err && err.status === 400 && state.dailyScope) {
+        state.dailyScope = "";
+        state.dailyVersion++;
+        return;
+      }
+      if (version === state.dailyVersion && key === state.apiKey) {
+        $("dailyInfo").textContent = state.lastDailyStats ? "每日用量读取失败，表格保留上次结果；请检查筛选日期或稍后重试。" :
+          "每日用量读取失败，请检查筛选日期或稍后重试。";
+      }
+    }).then(function () {
+      state.dailyPending = false;
+      if (version !== state.dailyVersion && state.apiKey) return loadDaily(true);
+    });
+  }
+
+  function changeDailyFilter(resetDates) {
+    state.dailyVersion++;
+    state.dailyLastPoll = 0;
+    if (resetDates) {
+      $("dailyStart").value = "";
+      $("dailyEnd").value = "";
+      state.dailyDatesTouched = false;
+    }
+    state.dailyScope = $("dailyScope").value || "";
+    return loadDaily(true);
+  }
+
   function loadStats(force) {
     if (!state.apiKey || state.statsPending || (!force && Date.now() - state.statsLastPoll < 10000)) return Promise.resolve();
     state.statsPending = true;
@@ -1158,7 +1293,7 @@
       kvRow("快照更新", fmtTime(data.updatedAt)));
 
     renderAccounts(data.accounts || []);
-    if (data.stale) showAlert("状态快照超过 15 秒未成功检查，当前展示的是上次数据，请检查网关状态。",
+    if (data.stale) showAlert("状态快照超过 15 秒未更新，当前展示的是上次数据，请检查网关状态。",
       false, "/admin/api/status");
   }
 
@@ -1167,11 +1302,11 @@
   }
 
   var STATE_TEXT = {
-    active: "可用", auth_invalid: "登录失效", cooldown: "冷却", paid_exhausted: "付费耗尽",
+    active: "可用", cooldown: "冷却", paid_exhausted: "付费耗尽",
     quota_exhausted: "付费耗尽", expired: "已过期", disabled: "失效"
   };
   var STATE_CLASS = {
-    active: "ok", auth_invalid: "danger", cooldown: "warn", paid_exhausted: "warn",
+    active: "ok", cooldown: "warn", paid_exhausted: "warn",
     quota_exhausted: "warn", expired: "warn", disabled: "danger"
   };
 
@@ -1277,17 +1412,9 @@
   }
 
   function reportRestoredListFilters() {
-    var sharedTrace = traceID();
-    var records = LIST_FILTERS.map(function (filter) {
-      return {event: "list_filter_restored", route: filter.route, status: 0, enabled: $(filter.id).checked};
+    LIST_FILTERS.forEach(function (filter) {
+      reportUIEvent("list_filter_restored", filter.route, 0, traceID(), $(filter.id).checked);
     });
-    if (!state.apiKey || !records.length) return;
-    fetch("/admin/api/client-events", {
-      method: "POST",
-      headers: {"Authorization": "Bearer " + state.apiKey, "Content-Type": "application/json",
-        "X-Workbuddy-Admin": "1", "X-Trace-ID": sharedTrace},
-      body: JSON.stringify({events: records})
-    }).catch(function () {});
   }
 
   function changeListFilter(kind) {
@@ -1495,17 +1622,41 @@
     var target = event && event.target;
     if (!target || typeof target.closest !== "function") return;
     var btn = target.closest("[data-account-delete]");
-    if (!btn) return;
-    var name = btn.getAttribute("data-account-delete");
+    if (btn) {
+      var name = btn.getAttribute("data-account-delete");
+      if (!name) return;
+      if (!window.confirm("确定删除凭据 " + name + " ？\n\n" +
+          "会从账号池移除该账号，并删除运行目录下的对应凭据文件。统计与历史日志保留，操作不可撤销。")) return;
+      state.policyVersion++;
+      api("/admin/api/account-delete", {method: "POST", body: {file: name}}).then(function () {
+        showAlert("已删除凭据 " + name + "，账号池已同步移除。", true);
+        return refreshActive();
+      }).catch(function (err) {
+        showAlert("删除失败：" + ((err && err.detail) || "请稍后重试"), false);
+      });
+      return;
+    }
+    var remarkBtn = target.closest("[data-account-remark]");
+    if (remarkBtn) editAccountRemark(remarkBtn);
+  }
+
+  function editAccountRemark(btn) {
+    if (!state.apiKey) return;
+    var name = btn.getAttribute("data-account-remark");
     if (!name) return;
-    if (!window.confirm("确定删除凭据 " + name + " ？\n\n" +
-        "会从账号池移除该账号，并删除此路径对应的凭据文件。统计与历史日志保留，操作不可撤销。")) return;
-    state.policyVersion++;
-    api("/admin/api/account-delete", {method: "POST", body: {file: name}}).then(function () {
-      showAlert("已删除凭据 " + name + "，账号池已同步移除。", true);
+    var current = btn.getAttribute("data-remark-value") || "";
+    var next = window.prompt("给账号 " + name + " 设置备注（留空清除，最多 120 个字符）：", current);
+    if (next === null) return;
+    next = next.trim();
+    if (next === current) return;
+    btn.disabled = true;
+    api("/admin/api/account-remark", {method: "POST", body: {target: name, remark: next}}).then(function () {
+      showAlert(next ? "备注已保存。" : "备注已清除。", true, "/admin/api/account-remark");
+      state.policyVersion++;
       return refreshActive();
     }).catch(function (err) {
-      showAlert("删除失败：" + ((err && err.detail) || "请稍后重试"), false);
+      btn.disabled = false;
+      showAlert("备注保存失败：" + ((err && err.detail) || "请稍后重试"), false, "/admin/api/account-remark");
     });
   }
 
@@ -1532,6 +1683,43 @@
       (labels[status] || "未知") + '</span>';
   }
 
+  function checkinAllAccounts() {
+    var button = $("checkinAllBtn"), output = $("checkinAllStatus");
+    if (!state.apiKey || !button || button.disabled) return Promise.resolve();
+    var label = button.textContent;
+    button.disabled = true;
+    button.textContent = "签到中…";
+    output.textContent = "正在依次签到账号池，请稍候…";
+    return api("/admin/api/checkin-all", {method: "POST", body: {}}).then(function (data) {
+      var summary = data.summary || {}, results = data.results || [];
+      var labels = {success: "成功", already: "已签", failed: "失败", skipped: "跳过"};
+      var lines = results.map(function (item) {
+        var text = (item.nickname || item.file || "账号") + "：" + (labels[item.status] || item.status);
+        if (item.message && item.status !== "already") text += "（" + item.message + "）";
+        return text;
+      });
+      var refreshed = count(data.quotaRefreshed);
+      var quotaNote = refreshed ? ("，额度已刷新 " + refreshed + " 个账号") :
+        (count(summary.success) > 0 ? "，额度将在 5 分钟内自动刷新" : "");
+      output.textContent = "签到完成：" + (lines.join("；") || "账号池为空") +
+        quotaNote +
+        "。合计 " + count(summary.total) + " 个：成功 " + count(summary.success) +
+        "，已签 " + count(summary.already) + "，失败 " + count(summary.failed) +
+        "，跳过 " + count(summary.skipped) + "。";
+      showAlert("一键签到完成：" + lines.join("；") + quotaNote,
+        count(summary.failed) === 0, "/admin/api/checkin-all");
+      state.policyVersion++;
+      return refreshActive();
+    }).catch(function (err) {
+      var message = (err && err.detail) || "请稍后重试";
+      output.textContent = "一键签到失败：" + message;
+      showAlert("一键签到失败：" + message, false, "/admin/api/checkin-all");
+    }).then(function () {
+      button.disabled = false;
+      button.textContent = label;
+    });
+  }
+
   function renderAccounts(list) {
     var onlyUsable = $("onlyUsableAccounts").checked;
     if (onlyUsable) {
@@ -1542,14 +1730,14 @@
     var tb = $("accountsTable").querySelector("tbody");
     var focusTarget = focusedPolicyTarget(tb);
     if (!list.length) {
-      updateTableBody(tb, '<tr><td colspan="16" class="empty">' +
+      updateTableBody(tb, '<tr><td colspan="17" class="empty">' +
         (onlyUsable ? "没有符合条件的可用账号，取消勾选可查看全部账号。" : "暂无账号数据（服务是否已写入状态快照？）") + '</td></tr>');
       return;
     }
     var html = list.map(function (a, i) {
       var st = STATE_TEXT[a.state] || a.state || "-";
       var cls = STATE_CLASS[a.state] || "";
-      if (a.schedulingEnabled === false && a.state !== "auth_invalid") {
+      if (a.schedulingEnabled === false) {
         st = a.state === "active" ? "已停用" : "已停用 · " + st;
         cls = "warn";
       }
@@ -1559,6 +1747,7 @@
         "<td>" + policySwitch("account", a.path, a.schedulingEnabled !== false, a.schedulingReason) + "</td>" +
         "<td class='mono'>" + esc(a.path) + "</td>" +
         "<td>" + esc(a.nickname || "-") + "</td>" +
+        "<td>" + remarkCell(a) + "</td>" +
         "<td>" + esc(site) + "</td>" +
         "<td><span class='badge " + cls + "'>" + esc(st) + "</span></td>" +
         "<td>" + esc(fmtTime(a.tokenExpiresAt)) + "</td>" +
@@ -1576,6 +1765,13 @@
     }).join("");
     updateTableBody(tb, html);
     restorePolicyFocus(tb, focusTarget);
+  }
+
+  function remarkCell(account) {
+    var remark = account.remark || "";
+    return '<button type="button" class="ghost remark-btn" data-account-remark="' + esc(account.path) +
+      '" data-remark-value="' + esc(remark) + '" title="' + esc(remark ? "点击修改备注：" + remark : "点击添加备注") +
+      '">' + esc(remark || "添加备注") + '</button>';
   }
 
   function quotaAmount(account, kind) {
@@ -1856,18 +2052,10 @@
         if (data.file) sel.value = data.file;
       }
       var box = $("logBox");
-      if (data.error) {
-        state.logsSignature = "";
-        box.textContent = "\u8bfb\u53d6\u65e5\u5fd7\u5931\u8d25: " + data.error;
-        return;
-      }
+      if (data.error) { box.textContent = "\u8bfb\u53d6\u65e5\u5fd7\u5931\u8d25: " + data.error; return; }
       var lines = (data.lines || []).slice().reverse();
-      var sig = (data.file || "") + "|" + lines.length + "|" + (lines[0] || "") + "|" + (lines[lines.length - 1] || "");
-      if (!initial && sig === state.logsSignature && box.textContent) return;
-      state.logsSignature = sig;
-      var keepScroll = !initial && box.scrollTop > 0 ? box.scrollTop : 0;
       box.textContent = lines.length ? lines.join("\n") : "\u8be5\u6587\u4ef6\u6682\u65e0\u65e5\u5fd7\u3002";
-      box.scrollTop = keepScroll;
+      box.scrollTop = 0;
       if (data.truncated) showAlert("\u65e5\u5fd7\u8fbe\u5230\u672c\u6b21\u8bfb\u53d6\u9884\u7b97\uff0c\u53ea\u5c55\u793a\u90e8\u5206\u884c\uff1b\u539f\u65e5\u5fd7\u6587\u4ef6\u672a\u4fee\u6539\u3002");
     }).catch(function () {
       if (!initial && file) return loadLogs(true);
@@ -2166,18 +2354,16 @@
     var classes = {success: "ok", failed: "danger", partial: "warn", cancelled: "warn", running: "warn"};
     $("tasksInfo").textContent = "服务器日志时区：" + (data.timezone || "-") + "（表内时间按浏览器时区显示） · 刷新 " + fmtTime(data.generatedAt) +
       (data.truncated ? " · 日志扫描达到预算，缺失记录不代表未执行。" : " · 执行记录以日志为准。");
-    updateTableBody($("tasksTable").querySelector("tbody"), (data.tasks || []).map(function (task, idx) {
+    $("tasksTable").querySelector("tbody").innerHTML = (data.tasks || []).map(function (task) {
       var next = task.nextRunAt ? fmtTime(task.nextRunAt) + (task.nextEstimated ? "（推算）" : "") :
         (!task.enabled ? "未启用" : task.oneShot && task.lastFinishedAt ? "本次启动已完成" : "等待调度日志");
-      var rowKey = task.id || task.name || String(idx);
-      var lastRun = fmtTime(task.lastRunAt) + (task.previousProcess ? "（重启前）" : "");
-      return "<tr data-row-key='" + esc(rowKey) + "'><td data-label='任务'>" + esc(task.name) + "</td><td data-label='启用'>" + (task.enabled ? "开启" : "关闭") +
-        "</td><td data-label='执行周期' class='task-description'>" + esc(task.schedule) + "</td><td data-label='上次执行记录'>" + esc(lastRun) +
+      return "<tr><td data-label='任务'>" + esc(task.name) + "</td><td data-label='启用'>" + (task.enabled ? "开启" : "关闭") +
+        "</td><td data-label='执行周期' class='task-description'>" + esc(task.schedule) + "</td><td data-label='上次执行记录'>" + esc(fmtTime(task.lastRunAt)) +
         "</td><td data-label='上次完成'>" + esc(fmtTime(task.lastFinishedAt)) + "</td><td data-label='执行结果'><span class='badge " +
         (classes[task.status] || "") + "'>" + esc(labels[task.status] || "无执行记录") +
         "</span></td><td data-label='下次预计执行'>" + esc(next) + "</td><td data-label='日志说明' class='task-description'>" + esc(task.detail || "当前服务尚无该任务日志，或日志已清理") +
         (task.logFile ? "<br><span class='mono'>" + esc(task.logFile) + "</span>" : "") + "</td></tr>";
-    }).join(""));
+    }).join("");
   }
 
   function loadLogSettings() {
@@ -2231,12 +2417,9 @@
 
   // ---- 路由与轮询 --------------------------------------------------------
   function refreshActive() {
-    if (typeof document !== "undefined" && document.hidden) return Promise.resolve();
     if (!state.apiKey || state.refreshPending || state.togglePending) return Promise.resolve();
     if (state.activeTab === "tasks" && Date.now() - state.tasksLastPoll < 15000) return Promise.resolve();
-    if (state.activeTab === "logs" && Date.now() - state.logsLastPoll < 6000) return Promise.resolve();
     if (state.activeTab === "tasks") state.tasksLastPoll = Date.now();
-    if (state.activeTab === "logs") state.logsLastPoll = Date.now();
     state.refreshPending = true;
     var policyVersion = state.policyVersion;
     var onErr = function () {
@@ -2259,6 +2442,8 @@
         }
         if (state.activeTab === "accounts") pollAddAccount();
       });
+    } else if (state.activeTab === "daily") {
+      pending = loadDaily(false);
     } else if (state.activeTab === "models") {
       pending = api("/admin/api/models?range=5h").then(function (data) {
         if (!state.togglePending && policyVersion === state.policyVersion) renderModels(data);
@@ -2279,7 +2464,7 @@
     if (name !== "overview") hideAllStatsChartHover();
     if (name !== "overview" && $("accountAlertTooltip")) $("accountAlertTooltip").hidden = true;
     if (name === "tasks") state.tasksLastPoll = 0;
-    if (name === "logs") state.logsLastPoll = 0;
+    if (name === "daily") state.dailyLastPoll = 0;
     state.activeTab = name;
     Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (t) {
       t.classList.toggle("active", t.getAttribute("data-tab") === name);
@@ -2295,12 +2480,9 @@
 
   function renderSettings(data) {
     state.settings = data;
-    $("apiKeyEnabled").checked = !!data.apiKeyEnabled;
-    var keys = data.apiKeys || [];
-    $("apiKeyState").textContent = !keys.length ? "尚未配置 Key；开启校验前请先添加至少一条。" :
-      "已配置 " + keys.length + " 条 Key" + (data.apiKeyMaxCount ? "（上限 " + data.apiKeyMaxCount + "）" : "") +
-      "；开启校验时客户端需匹配其中任意一条。";
-    renderAPIKeyRows(keys);
+    $("apiKeyEnabled").checked = data.apiKeyEnabled;
+    $("modelAPIKey").value = "";
+    $("apiKeyState").textContent = data.apiKeyConfigured ? "已配置 API Key，留空将保留原值。" : "尚未配置 API Key。";
     $("apiPortValue").textContent = data.apiPort;
     $("webPortValue").textContent = data.webPort;
     $("configuredApiPort").value = data.configuredApiPort || data.apiPort;
@@ -2321,121 +2503,20 @@
   }
 
   function setSettingsBusy(busy) {
-    ["apiKeyEnabled", "newAPIKeyLabel", "newAPIKeyValue", "generateAPIKey", "addAPIKey",
-      "configuredApiPort", "configuredWebPort", "saveAPISettings", "savePortSettings"]
+    ["apiKeyEnabled", "modelAPIKey", "configuredApiPort", "configuredWebPort", "saveAPISettings", "savePortSettings"]
       .forEach(function (id) { $(id).disabled = busy; });
-  }
-
-  function renderAPIKeyRows(keys) {
-    var body = $("apiKeyTable").querySelector("tbody");
-    var revealed = state.apiKeyRevealed || {};
-    var keep = {};
-    keys.forEach(function (item) { if (item.id) keep[item.id] = true; });
-    // 已删除的 Key 不再保留任何明文，避免列表变化后残留。
-    Object.keys(revealed).forEach(function (id) { if (!keep[id]) delete revealed[id]; });
-    state.apiKeyRevealed = revealed;
-    if (!keys.length) {
-      body.innerHTML = '<tr><td colspan="4" class="hint">还没有模型 API Key。</td></tr>';
-      return;
-    }
-    body.innerHTML = keys.map(function (item) {
-      var shown = !!(item.id && revealed[item.id]);
-      var value = shown ? revealed[item.id] : (item.apiKeyMasked || "****");
-      return '<tr>' +
-        '<td>' + esc(item.label || "未命名") + '</td>' +
-        '<td class="api-key-value">' + esc(value) + '</td>' +
-        '<td>' + esc(formatKeyCreatedAt(item.createdAt)) + '</td>' +
-        '<td><div class="api-key-actions">' +
-        '<button type="button" data-reveal="' + esc(item.id || "") + '">' + (shown ? "隐藏" : "显示") + '</button>' +
-        '<button type="button" class="danger" data-delete="' + esc(item.id || "") + '" data-label="' +
-        esc(item.label || "未命名") + '" data-last="' + (keys.length === 1 ? "1" : "0") + '">删除</button>' +
-        '</div></td></tr>';
-    }).join("");
-  }
-
-  function formatKeyCreatedAt(value) {
-    if (!value) return "—";
-    var date = new Date(value);
-    if (!date || isNaN(date.getTime())) return value;
-    return date.toLocaleString("zh-CN", {hour12: false});
-  }
-
-  function handleAPIKeyTableClick(event) {
-    var button = event.target;
-    while (button && button.tagName !== "BUTTON") button = button.parentNode;
-    if (!button || button.disabled) return;
-    var revealID = button.getAttribute("data-reveal");
-    if (revealID) { toggleAPIKeyReveal(revealID); return; }
-    var deleteID = button.getAttribute("data-delete");
-    if (deleteID) {
-      removeAPIKey(deleteID, button.getAttribute("data-label") || "未命名", button.getAttribute("data-last") === "1");
-    }
-  }
-
-  // 明文只保存在当前页面的内存里，不写 sessionStorage / localStorage / console。
-  function toggleAPIKeyReveal(id) {
-    var revealed = state.apiKeyRevealed || {};
-    if (Object.prototype.hasOwnProperty.call(revealed, id)) {
-      delete revealed[id];
-      renderAPIKeyRows((state.settings && state.settings.apiKeys) || []);
-      return Promise.resolve();
-    }
-    setSettingsBusy(true);
-    return api("/admin/api/api-key-reveal", {method: "POST", body: {id: id}}).then(function (data) {
-      state.apiKeyRevealed = state.apiKeyRevealed || {};
-      state.apiKeyRevealed[id] = data.apiKey;
-      renderAPIKeyRows((state.settings && state.settings.apiKeys) || []);
-    }).catch(function () {}).then(function () { setSettingsBusy(false); });
-  }
-
-  function removeAPIKey(id, label, last) {
-    if (last && state.settings && state.settings.apiKeyEnabled) {
-      showAlert("要删除最后一条 Key，请先关闭模型 API Key 校验并保存。");
-      return Promise.resolve();
-    }
-    var message = "确定删除模型 API Key「" + label + "」？";
-    if (!window.confirm(message)) return Promise.resolve();
-    setSettingsBusy(true);
-    return api("/admin/api/api-key-delete", {method: "POST", body: {id: id}}).then(function (data) {
-      renderSettings(data.settings || state.settings || {apiKeys: []});
-      showAlert("已删除该 Key，鉴权开关未改变。", true);
-    }).catch(function () {}).then(function () { setSettingsBusy(false); });
-  }
-
-  function addAPIKey() {
-    var label = $("newAPIKeyLabel").value.trim();
-    var key = $("newAPIKeyValue").value;
-    setSettingsBusy(true);
-    return api("/admin/api/api-key-create", {method: "POST", body: {label: label, apiKey: key}}).then(function (data) {
-      $("newAPIKeyLabel").value = "";
-      $("newAPIKeyValue").value = "";
-      $("newAPIKeyValue").type = "password";
-      if (data.settings) renderSettings(data.settings);
-      // 原文仅本次提示显示，不写浏览器存储。
-      window.alert((data.generated ? "已自动生成并添加一条 Key：\n\n" : "已添加一条 Key：\n\n") + data.apiKey +
-        "\n\n请复制保存。之后可在列表中点「显示」再次查看。");
-    }).catch(function () {}).then(function () { setSettingsBusy(false); });
-  }
-
-  function generateAPIKeyValue() {
-    var entropy = new Uint8Array(16);
-    window.crypto.getRandomValues(entropy);
-    var text = "";
-    for (var i = 0; i < entropy.length; i++) text += ("0" + entropy[i].toString(16)).slice(-2);
-    $("newAPIKeyValue").value = text;
-    $("newAPIKeyValue").type = "text";
   }
 
   function saveAPISettings() {
     var enabled = $("apiKeyEnabled").checked;
-    var keys = (state.settings && state.settings.apiKeys) || [];
-    if (enabled && !keys.length) {
-      showAlert("开启模型 API Key 校验前必须至少添加一条 Key。");
+    var key = $("modelAPIKey").value;
+    if (enabled && !key && !(state.settings && state.settings.apiKeyConfigured)) {
+      showAlert("开启 API Key 校验前必须输入一个 Key。");
       reportUIEvent("settings_validation_failed", "/admin/api/settings", 0, traceID());
       return;
     }
     setSettingsBusy(true);
-    return api("/admin/api/settings", {method: "POST", body: {apiKeyEnabled: enabled}})
+    return api("/admin/api/settings", {method: "POST", body: {apiKeyEnabled: enabled, apiKey: key}})
       .then(function (data) {
         renderSettings(data);
         showAlert("已写入 config.json，API 鉴权设置立即生效；管理鉴权未改变。", true);
@@ -2470,7 +2551,6 @@
       sessionStorage.setItem(KEY_STORAGE, key);
       reportRestoredListFilters();
       renderSettings(data);
-      syncAuthBar(true);
       $("tabs").classList.remove("hidden");
       $("dashboard").classList.remove("hidden");
       $("setupPanel").classList.add("hidden");
@@ -2502,7 +2582,6 @@
         state.apiKey = "";
         sessionStorage.removeItem(KEY_STORAGE);
         lockDashboard();
-        if ($("loginPanel")) $("loginPanel").classList.add("hidden");
         $("setupPanel").classList.remove("hidden");
         $("initializeAdmin").disabled = !data.canInitialize;
         setConn("等待初始化", "");
@@ -2515,7 +2594,6 @@
         saveKey();
       } else {
         lockDashboard();
-        if ($("loginPanel")) $("loginPanel").classList.remove("hidden");
         setConn("等待管理登录", "");
         showAlert("请输入 config.json 中的 gateway.adminKey。");
       }
@@ -2547,14 +2625,28 @@
     $("statsApply").addEventListener("click", function () { changeStatsFilter(false); });
     $("statsPeriod").addEventListener("change", function () { changeStatsFilter(true); });
     $("statsAccount").addEventListener("change", function () { changeStatsFilter(false); });
+    $("dailyApply").addEventListener("click", function () { changeDailyFilter(false); });
+    $("dailyScope").addEventListener("change", function () { changeDailyFilter(false); });
+    $("dailyMetric").addEventListener("change", function () {
+      state.dailyMetric = this.value || "tokens";
+      if (state.lastDailyStats) renderDaily(state.lastDailyStats);
+    });
+    $("dailyDimension").addEventListener("change", function () {
+      state.dailyDimension = this.value || "account";
+      if (state.lastDailyStats) renderDaily(state.lastDailyStats);
+    });
+    ["dailyStart", "dailyEnd"].forEach(function (id) {
+      $(id).addEventListener("change", function () { state.dailyDatesTouched = true; });
+    });
     // 图表 viewBox 跟随容器宽度，窗口尺寸变化后重绘一次（用 rAF 合并连续事件）。
     var statsResizePending = false;
     window.addEventListener("resize", function () {
-      if (!state.lastStats || statsResizePending) return;
+        if ((!state.lastStats && !state.lastDailyStats) || statsResizePending) return;
       statsResizePending = true;
       (window.requestAnimationFrame || function (fn) { fn(); })(function () {
         statsResizePending = false;
-        if (state.lastStats) renderStats(state.lastStats);
+          if (state.activeTab === "overview" && state.lastStats) renderStats(state.lastStats);
+          else if (state.activeTab === "daily" && state.lastDailyStats) renderDaily(state.lastDailyStats);
       });
     });
     $("logout").addEventListener("click", function () {
@@ -2566,9 +2658,6 @@
     });
     $("initializeAdmin").addEventListener("click", initializeAdmin);
     $("saveAPISettings").addEventListener("click", saveAPISettings);
-    $("addAPIKey").addEventListener("click", addAPIKey);
-    $("generateAPIKey").addEventListener("click", generateAPIKeyValue);
-    $("apiKeyTable").addEventListener("click", handleAPIKeyTableClick);
     $("savePortSettings").addEventListener("click", savePortSettings);
     bindAccountAlertTooltip();
     $("editConfig").addEventListener("click", showConfigWarning);
@@ -2596,6 +2685,7 @@
     $("accountsTable").addEventListener("click", togglePolicy);
     $("accountsTable").addEventListener("click", accountRowActions);
     $("addAccountBtn").addEventListener("click", openAddAccount);
+    $("checkinAllBtn").addEventListener("click", checkinAllAccounts);
     $("addStart").addEventListener("click", startAddAccount);
     $("addCancel").addEventListener("click", closeAddAccount);
     $("addAccountCopy").addEventListener("click", copyAddAccountLink);
@@ -2603,9 +2693,6 @@
     $("modelsTable").addEventListener("click", toggleRateDetail);
     $("logFile").addEventListener("change", function () { loadLogs(false); });
     $("logLines").addEventListener("change", function () { loadLogs(false); });
-    document.addEventListener("visibilitychange", function () {
-      if (!document.hidden && state.apiKey) refreshActive();
-    });
 
     discoverSetup();
     state.timer = setInterval(refreshActive, POLL_MS);

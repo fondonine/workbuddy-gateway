@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"embed"
 	"encoding/json"
@@ -13,8 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"path/filepath"
-	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -66,9 +63,6 @@ func registerWebUIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/credentials", handleWebUICredentials)
 	mux.HandleFunc("/admin/api/setup", handleWebUISetup)
 	mux.HandleFunc("/admin/api/settings", handleWebUISettings)
-	mux.HandleFunc("/admin/api/api-key-create", handleWebUIAPIKeyCreate)
-	mux.HandleFunc("/admin/api/api-key-delete", handleWebUIAPIKeyDelete)
-	mux.HandleFunc("/admin/api/api-key-reveal", handleWebUIAPIKeyReveal)
 	mux.HandleFunc("/admin/api/client-events", handleWebUIClientEvent)
 	mux.HandleFunc("/admin/api/account-toggle", handleWebUIAccountToggle)
 	mux.HandleFunc("/admin/api/model-toggle", handleWebUIModelToggle)
@@ -79,23 +73,25 @@ func registerWebUIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/rate-detail", handleWebUIRateDetail)
 	mux.HandleFunc("/admin/api/stats", handleWebUIStats)
 	mux.HandleFunc("/admin/api/account-alerts", handleWebUIAccountAlerts)
+	mux.HandleFunc("/admin/api/checkin-all", handleWebUICheckinAll)
+	mux.HandleFunc("/admin/api/account-remark", handleWebUIAccountRemark)
 	mux.HandleFunc("/admin/api/account-add", handleWebUIAccountAdd)
 	mux.HandleFunc("/admin/api/account-cancel", handleWebUIAccountCancel)
 	mux.HandleFunc("/admin/api/account-delete", handleWebUIAccountDelete)
 }
 
-// 只读日志视图，不参与任务调度。
+// 只读日志视图：无额外调度器、任务状态文件或内存任务登记表。
 type scheduledTaskEvent struct {
 	Task      string `json:"task"`
 	Phase     string `json:"phase"`
-	Status    string `json:"status,omitempty"`
+	Status    string `json:"status"`
 	Trace     string `json:"trace"`
 	PID       int    `json:"pid"`
 	At        int64  `json:"at"`
-	StartedAt int64  `json:"startedAt,omitempty"`
-	NextAt    int64  `json:"nextAt,omitempty"`
-	Detail    string `json:"detail,omitempty"`
-	File      string `json:"logFile,omitempty"`
+	StartedAt int64  `json:"startedAt"`
+	NextAt    int64  `json:"nextAt"`
+	Detail    string `json:"detail"`
+	File      string `json:"-"`
 }
 
 type scheduledTaskView struct {
@@ -107,7 +103,6 @@ type scheduledTaskView struct {
 	OneShot         bool   `json:"oneShot,omitempty"`
 	LastRunAt       int64  `json:"lastRunAt,omitempty"`
 	LastFinishedAt  int64  `json:"lastFinishedAt,omitempty"`
-	PreviousProcess bool   `json:"previousProcess,omitempty"`
 	NextRunAt       int64  `json:"nextRunAt,omitempty"`
 	NextEstimated   bool   `json:"nextEstimated"`
 	Status          string `json:"status"`
@@ -126,7 +121,7 @@ func taskViewDefinitions() []scheduledTaskView {
 	return []scheduledTaskView{
 		{ID: "config_reload", Name: "配置热加载", Schedule: "每1秒；高频日志每60秒汇总", Enabled: true, IntervalSeconds: 1},
 		{ID: "credential_reload", Name: "凭据文件扫描", Schedule: fmt.Sprintf("每%d秒；高频日志每60秒汇总", cfg.ReloadInterval), Enabled: cfg.ReloadInterval > 0, IntervalSeconds: int64(cfg.ReloadInterval)},
-		{ID: "status_snapshot", Name: "状态快照检查", Schedule: "每3秒检查；变化时写入，空闲每60秒写入一次", Enabled: true, IntervalSeconds: int64(statusCheckInterval / time.Second)},
+		{ID: "status_snapshot", Name: "状态快照写入", Schedule: "每3秒；高频日志每60秒汇总", Enabled: true, IntervalSeconds: 3},
 		{ID: "token_check", Name: "令牌有效期检查", Schedule: "每5分钟；临近过期才续期", Enabled: true, IntervalSeconds: 300},
 		{ID: "keepalive", Name: "主动续期保活", Schedule: "每日 " + formatKeepaliveHours(cfg.KeepaliveHours) + "（服务器本地时间）", Enabled: keepaliveEnabled},
 		{ID: "keepalive_catchup", Name: "启动续期补跑", Schedule: "启动后90秒；只处理久未续期账号", Enabled: keepaliveEnabled, OneShot: true},
@@ -138,16 +133,14 @@ func taskViewDefinitions() []scheduledTaskView {
 	}
 }
 
-func aggregateTaskViews(events []scheduledTaskEvent, now time.Time, pid int, bootAt int64, savedKeepalive scheduledTaskEvent) []scheduledTaskView {
+func aggregateTaskViews(events []scheduledTaskEvent, now time.Time, pid int, bootAt int64) []scheduledTaskView {
 	rows := taskViewDefinitions()
-	latestAt := now.Add(time.Minute).UnixMilli()
-	lastKeepalive := latestKeepaliveResult(events, savedKeepalive, latestAt)
 	for i := range rows {
 		row := &rows[i]
 		row.Status = "unknown"
 		var execution, schedule scheduledTaskEvent
 		for _, event := range events {
-			if event.Task != row.ID || event.PID != pid || event.At < bootAt || event.At > latestAt {
+			if event.Task != row.ID || event.PID != pid || event.At < bootAt || event.At > now.Add(time.Minute).UnixMilli() {
 				continue
 			}
 			if event.Phase == "scheduled" || event.Phase == "disabled" || event.NextAt > 0 {
@@ -169,14 +162,6 @@ func aggregateTaskViews(events []scheduledTaskEvent, now time.Time, pid int, boo
 			// 旧轮次稍后结束不能覆盖已经启动的新轮次。
 			if newStart > oldStart || newStart == oldStart && event.At >= execution.At {
 				execution = event
-			}
-		}
-		if row.ID == "keepalive" && row.Enabled && lastKeepalive.At > 0 {
-			sameRoundCompleted := execution.Phase == "started" && execution.Trace != "" &&
-				execution.Trace == lastKeepalive.Trace && lastKeepalive.At >= execution.At
-			if execution.At == 0 || sameRoundCompleted || execution.Phase == "completed" && lastKeepalive.At > execution.At {
-				execution = lastKeepalive
-				row.PreviousProcess = execution.PID != pid || execution.At < bootAt
 			}
 		}
 		if execution.At > 0 {
@@ -210,22 +195,15 @@ func aggregateTaskViews(events []scheduledTaskEvent, now time.Time, pid int, boo
 				row.NextEstimated = true
 			} else if next <= now.UnixMilli() {
 				next = 0
-				if row.ID != "keepalive" {
-					row.Detail += "；计划时间已过，等待新的调度日志"
-				}
+				row.Detail += "；计划时间已过，等待新的调度日志"
 			}
 			row.NextRunAt = next / 1000
-		}
-		if row.ID == "keepalive" && row.Enabled && row.NextRunAt == 0 {
-			row.NextRunAt = nextKeepaliveTime(now, cfg.KeepaliveHours).Unix()
-			row.NextEstimated = true
 		}
 	}
 	return rows
 }
 
-// keepaliveHistory 只在缺少结果文件的启动时使用；逐个查阅保留日志，找到最近一次完成即停止。
-func readTaskEvents(keepaliveHistory bool) ([]scheduledTaskEvent, int64, bool, error) {
+func readTaskEvents() ([]scheduledTaskEvent, int64, bool, error) {
 	entries, err := os.ReadDir(logDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, false, nil
@@ -248,12 +226,9 @@ func readTaskEvents(keepaliveHistory bool) ([]scheduledTaskEvent, int64, bool, e
 	var events []scheduledTaskEvent
 	var scanned int64
 	truncated := false
-	tag := []byte("[定时任务] ")
-	var lastKeepalive scheduledTaskEvent
-	latestAt := time.Now().Add(time.Minute).UnixMilli()
 	for index, name := range names {
 		budget := taskLogReadBudget - scanned
-		if !keepaliveHistory && budget <= 0 {
+		if budget <= 0 {
 			truncated = true
 			break
 		}
@@ -266,114 +241,43 @@ func readTaskEvents(keepaliveHistory bool) ([]scheduledTaskEvent, int64, bool, e
 			f.Close()
 			return nil, scanned, true, errors.New("任务日志不是可读普通文件")
 		}
-		size := st.Size()
-		if !keepaliveHistory {
-			size = min(size, budget)
-		}
+		size := min(st.Size(), budget)
+		data := make([]byte, int(size))
 		start := st.Size() - size
-		partRead, scanErr := scanLogRangeLines(f, start, size, start > 0, func(line []byte) {
-			marker := bytes.Index(line, tag)
-			if marker < 0 {
-				return
-			}
-			raw := line[marker+len(tag):]
-			if keepaliveHistory && !bytes.Contains(raw, []byte(`"keepalive"`)) {
-				return
-			}
-			var event scheduledTaskEvent
-			if json.Unmarshal(raw, &event) != nil || event.Task == "" || event.At <= 0 {
-				return
-			}
-			event.File = name
-			if keepaliveHistory {
-				if isKeepaliveCompletion(event) && event.At <= latestAt && event.At > lastKeepalive.At {
-					lastKeepalive = event
-				}
-				return
-			}
-			events = append(events, event)
-		})
+		count, readErr := f.ReadAt(data, start)
 		f.Close()
-		if scanErr != nil {
-			return nil, scanned, true, scanErr
+		if readErr != nil && readErr != io.EOF {
+			return nil, scanned, true, readErr
 		}
-		scanned += partRead
-		if keepaliveHistory {
-			if lastKeepalive.At > 0 {
-				return []scheduledTaskEvent{lastKeepalive}, scanned, false, nil
-			}
-			continue
+		if int64(count) != size {
+			return nil, scanned, true, errors.New("任务日志读取期间被截断，请重试")
 		}
+		scanned += size
 		if start > 0 {
 			truncated = true
+			if end := bytes.IndexByte(data, '\n'); end >= 0 {
+				data = data[end+1:]
+			} else {
+				data = nil
+			}
+		}
+		for _, line := range bytes.Split(data, []byte{'\n'}) {
+			marker := bytes.Index(line, []byte("[定时任务] "))
+			if marker < 0 {
+				continue
+			}
+			var event scheduledTaskEvent
+			if json.Unmarshal(line[marker+len("[定时任务] "):], &event) != nil || event.Task == "" || event.At <= 0 {
+				continue
+			}
+			event.File = name
+			events = append(events, event)
 		}
 		if scanned >= taskLogReadBudget && index < len(names)-1 {
 			truncated = true
 		}
 	}
 	return events, scanned, truncated, nil
-}
-
-// scanLogRangeLines 以固定缓冲顺序扫描文件尾部区间，避免一次性分配 16 MiB 缓冲和整块 bytes.Split 切片。
-// skipPartialFirst 为 true 时丢弃截断处的首个不完整行，与原整块读取语义完全一致。
-func scanLogRangeLines(f *os.File, start, size int64, skipPartialFirst bool, visit func([]byte)) (int64, error) {
-	if size <= 0 {
-		return 0, nil
-	}
-	sr := io.NewSectionReader(f, start, size)
-	br := bufio.NewReaderSize(sr, 64<<10)
-	var total int64
-	if skipPartialFirst {
-		skipped, err := br.ReadBytes('\n')
-		total += int64(len(skipped))
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if total != size {
-					return total, errors.New("日志读取期间被截断，请重试")
-				}
-				return total, nil
-			}
-			return total, err
-		}
-	}
-	var longLine []byte
-	for {
-		frag, isPrefix, err := br.ReadLine()
-		if len(frag) > 0 || isPrefix {
-			if isPrefix || len(longLine) > 0 {
-				longLine = append(longLine, frag...)
-			}
-		}
-		if !isPrefix && (len(frag) > 0 || len(longLine) > 0 || err == nil) {
-			line := frag
-			if len(longLine) > 0 {
-				line = longLine
-			}
-			total += int64(len(line))
-			if err == nil {
-				total++ // '\n'（若为 CRLF 则在下方修正字节数检查）
-			}
-			if len(line) > 0 {
-				visit(line)
-			}
-			longLine = longLine[:0]
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return total, err
-		}
-	}
-	// SectionReader 精确限制了最多读取 size 字节；用 Seek 当前偏移校验文件在读取期间未被并发截断。
-	readBytes, seekErr := sr.Seek(0, io.SeekCurrent)
-	if seekErr != nil {
-		return total, seekErr
-	}
-	if readBytes != size {
-		return readBytes, errors.New("日志读取期间被截断，请重试")
-	}
-	return readBytes, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -590,32 +494,41 @@ func readRateEvents() (rateLogScan, error) {
 			return scan, errors.New("倍率日志不是可读普通文件")
 		}
 		size := min(st.Size(), budget)
+		data := make([]byte, int(size))
 		start := st.Size() - size
-		tagModels := []byte("[Models] 官方倍率")
-		tagPrice := []byte("[ModelPrice]")
-		tagCost := []byte("[ModelCost]")
-		tagAutoProbe := []byte("阶段=自动探测调度")
-		partRead, scanErr := scanLogRangeLines(f, start, size, start > 0, func(raw []byte) {
-			if !scan.AutoProbeKnown && bytes.Contains(raw, tagAutoProbe) {
-				if m := rateProbeModeRe.FindStringSubmatch(string(raw)); m != nil {
+		count, readErr := f.ReadAt(data, start)
+		f.Close()
+		if readErr != nil && readErr != io.EOF {
+			scan.Truncated = true
+			return scan, readErr
+		}
+		if int64(count) != size {
+			scan.Truncated = true
+			return scan, errors.New("倍率日志读取期间被截断，请重试")
+		}
+		scan.Scanned += size
+		if start > 0 {
+			scan.Truncated = true
+			if end := bytes.IndexByte(data, '\n'); end >= 0 {
+				data = data[end+1:]
+			} else {
+				data = nil
+			}
+		}
+		for _, raw := range bytes.Split(data, []byte{'\n'}) {
+			if len(raw) == 0 {
+				continue
+			}
+			line := string(raw)
+			// 探测调度状态：用于告诉用户「未知」时怎么刷新，同样取自普通日志。
+			if !scan.AutoProbeKnown && strings.Contains(line, "阶段=自动探测调度") {
+				if m := rateProbeModeRe.FindStringSubmatch(line); m != nil {
 					scan.AutoProbeEnabled, scan.AutoProbeKnown = m[1] == "已开启", true
 				}
 			}
-			if !bytes.Contains(raw, tagModels) && !bytes.Contains(raw, tagPrice) && !bytes.Contains(raw, tagCost) {
-				return
-			}
-			if record, ok := parseRateLine(string(raw), name); ok {
+			if record, ok := parseRateLine(line, name); ok {
 				scan.Records = append(scan.Records, record)
 			}
-		})
-		f.Close()
-		if scanErr != nil {
-			scan.Truncated = true
-			return scan, scanErr
-		}
-		scan.Scanned += partRead
-		if start > 0 {
-			scan.Truncated = true
 		}
 		if scan.Scanned >= rateLogReadBudget && index < len(names)-1 {
 			scan.Truncated = true
@@ -761,86 +674,21 @@ func rateRefreshHint(autoProbeEnabled bool) string {
 	return "后台自动探测已关闭。可用该站点账号请求一次模型；只有完整回复中的有效 usage.credit 才会更新实测来源，未返回 usage 时保留上次结论，不能由积分推算倍率。"
 }
 
-// 短暂缓存任务日志扫描结果：避免连续轮询或刷新重复扫描 16 MiB 普通日志。
-var taskEventsCache struct {
-	sync.Mutex
-	at        time.Time
-	logKey    string
-	events    []scheduledTaskEvent
-	scanned   int64
-	truncated bool
-}
-
-const taskEventsCacheTTL = 2 * time.Second
-
-func currentLatestGatewayLogStamp() string {
-	entries, err := os.ReadDir(logDir)
-	if err != nil {
-		return ""
-	}
-	latest := ""
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.Type().IsRegular() && strings.HasPrefix(name, "gateway-") && logFilePattern.MatchString(name) && name > latest {
-			latest = name
-		}
-	}
-	if latest == "" {
-		return "empty"
-	}
-	info, err := os.Stat(filepath.Join(logDir, latest))
-	if err != nil {
-		return ""
-	}
-	return fmt.Sprintf("%s:%d:%d", latest, info.Size(), info.ModTime().UnixNano())
-}
-
 func handleWebUITasks(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "只读页面，仅支持 GET")
 		return
 	}
-	stamp := currentLatestGatewayLogStamp()
-	var (
-		events    []scheduledTaskEvent
-		scanned   int64
-		truncated bool
-		err       error
-		hitCache  bool
-	)
-	taskEventsCache.Lock()
-	if stamp != "" && stamp == taskEventsCache.logKey && !taskEventsCache.at.IsZero() && time.Since(taskEventsCache.at) < taskEventsCacheTTL {
-		events = taskEventsCache.events
-		scanned = taskEventsCache.scanned
-		truncated = taskEventsCache.truncated
-		hitCache = true
-	}
-	taskEventsCache.Unlock()
-	if !hitCache {
-		events, scanned, truncated, err = readTaskEvents(false)
-		if err == nil && stamp != "" {
-			taskEventsCache.Lock()
-			taskEventsCache.at = time.Now()
-			taskEventsCache.logKey = stamp
-			taskEventsCache.events = events
-			taskEventsCache.scanned = scanned
-			taskEventsCache.truncated = truncated
-			taskEventsCache.Unlock()
-		}
-	}
+	events, scanned, truncated, err := readTaskEvents()
 	if err != nil {
 		log.Printf("[管理定时任务] traceId=%s 结果=读取失败 原因=%s 说明=保留页面上次数据，不伪装成任务成功", debugTraceID(r), safeDebugError(err))
 		writeJSONError(w, http.StatusServiceUnavailable, "任务日志暂不可读，请稍后重试")
 		return
 	}
 	now := time.Now()
-	saved, saveErr := readKeepaliveResult()
-	if saveErr != nil && !errors.Is(saveErr, os.ErrNotExist) {
-		log.Printf("[管理定时任务] traceId=%s 阶段=读取最近主动续期结果 结果=失败 原因=%s 说明=使用普通日志中的记录，不推断执行成功", debugTraceID(r), safeDebugError(saveErr))
-	}
-	rows := aggregateTaskViews(events, now, os.Getpid(), taskLogBootAt, saved)
-	log.Printf("[管理定时任务] traceId=%s 结果=读取成功 命中缓存=%t 任务数=%d 日志记录=%d 扫描字节=%d 截断=%t 最近主动续期完成毫秒=%d 说明=只读结果，不触发任务或修改调度", debugTraceID(r), hitCache, len(rows), len(events), scanned, truncated, saved.At)
-	writeAdminData(w, r, map[string]any{"tasks": rows, "generatedAt": now.Unix(), "timezone": now.Format("MST -07:00"), "readBytes": scanned, "readBudgetBytes": taskLogReadBudget, "truncated": truncated, "source": "gateway 日志；主动续期完成结果可跨重启", "note": "主动续期显示最近一次已完成的结果，并与启动补跑分别记录。执行中和实际调度计划只取当前进程；缺少计划时标注推算。"})
+	rows := aggregateTaskViews(events, now, os.Getpid(), taskLogBootAt)
+	log.Printf("[管理定时任务] traceId=%s 结果=读取成功 任务数=%d 日志记录=%d 扫描字节=%d 截断=%t 说明=仅读现有日志，不触发任务或修改调度", debugTraceID(r), len(rows), len(events), scanned, truncated)
+	writeAdminData(w, r, map[string]any{"tasks": rows, "generatedAt": now.Unix(), "timezone": now.Format("MST -07:00"), "readBytes": scanned, "readBudgetBytes": taskLogReadBudget, "truncated": truncated, "source": "gateway 日志；仅当前服务进程", "note": "高频本地任务每60秒记录最近一次执行，状态变化即时记录；下次时间按日志中的定时计划推算，事件触发可能提前。无日志时不判定成功。"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -918,142 +766,8 @@ type webStatusResponse struct {
 	Health      accountHealth             `json:"health"`
 }
 
-type snapshotCache struct {
-	sync.Mutex
-	absPath     string
-	size        int64
-	modTimeNano int64
-	valid       bool
-	snap        statusSnapshot
-}
-
-var statusSnapshotMemCache snapshotCache
-
-// matches 由持有缓存锁的调用方使用。
-func (c *snapshotCache) matches(abs string, info os.FileInfo) bool {
-	return info != nil && info.Mode().IsRegular() && c.valid &&
-		c.absPath == abs && c.size == info.Size() && c.modTimeNano == info.ModTime().UnixNano()
-}
-
-func cloneStatusSnapshot(src statusSnapshot) statusSnapshot {
-	out := src
-	if src.Accounts != nil {
-		out.Accounts = make([]accountSnapshot, len(src.Accounts))
-		for i, a := range src.Accounts {
-			cp := a
-			if a.Alerts != nil {
-				cp.Alerts = append([]accountAlertMark(nil), a.Alerts...)
-			}
-			if a.SchedulingEnabled != nil {
-				v := *a.SchedulingEnabled
-				cp.SchedulingEnabled = &v
-			}
-			if a.ModelStates != nil {
-				cp.ModelStates = make(map[string]modelStateSnapshot, len(a.ModelStates))
-				for k, st := range a.ModelStates {
-					cp.ModelStates[k] = st
-				}
-			}
-			out.Accounts[i] = cp
-		}
-	}
-	if src.Models != nil {
-		out.Models = make([]modelStatSnapshot, len(src.Models))
-		for i, m := range src.Models {
-			cp := m
-			if m.Enabled != nil {
-				v := *m.Enabled
-				cp.Enabled = &v
-			}
-			out.Models[i] = cp
-		}
-	}
-	if src.ModelCatalog != nil {
-		out.ModelCatalog = make([]modelStatSnapshot, len(src.ModelCatalog))
-		for i, m := range src.ModelCatalog {
-			cp := m
-			if m.Enabled != nil {
-				v := *m.Enabled
-				cp.Enabled = &v
-			}
-			out.ModelCatalog[i] = cp
-		}
-	}
-	return out
-}
-
-// persistStatusSnapshot 只在内容变化或到了定期落盘时间时写文件。调用方串行化写入。
-func persistStatusSnapshot(snap statusSnapshot) (bool, error) {
-	abs, err := filepath.Abs(statusSnapshotFile)
-	if err != nil {
-		return false, err
-	}
-	info, _ := os.Stat(abs)
-	checkedAt := snap.UpdatedAt
-	statusSnapshotMemCache.Lock()
-	if statusSnapshotMemCache.matches(abs, info) && statusSnapshotMemCache.snap.checkedAt > 0 {
-		previous := statusSnapshotMemCache.snap
-		elapsed := checkedAt - previous.UpdatedAt
-		if elapsed >= 0 && elapsed < int64(statusWriteInterval/time.Second) {
-			snap.UpdatedAt, previous.UpdatedAt, previous.checkedAt = 0, 0, 0
-			if reflect.DeepEqual(snap, previous) {
-				statusSnapshotMemCache.snap.checkedAt = checkedAt
-				statusSnapshotMemCache.Unlock()
-				return false, nil
-			}
-			snap.UpdatedAt = checkedAt
-		}
-	}
-	statusSnapshotMemCache.Unlock()
-
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	tmp := abs + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return false, err
-	}
-	if err := os.Rename(tmp, abs); err != nil {
-		return false, err
-	}
-	info, err = os.Stat(abs)
-	if err != nil || !info.Mode().IsRegular() {
-		return true, err
-	}
-	snap.checkedAt = checkedAt
-	statusSnapshotMemCache.Lock()
-	statusSnapshotMemCache.absPath = abs
-	statusSnapshotMemCache.size = info.Size()
-	statusSnapshotMemCache.modTimeNano = info.ModTime().UnixNano()
-	statusSnapshotMemCache.snap = snap
-	statusSnapshotMemCache.valid = true
-	statusSnapshotMemCache.Unlock()
-	return true, nil
-}
-
-func (snap statusSnapshot) isStale(now time.Time) bool {
-	checkedAt := snap.checkedAt
-	if checkedAt == 0 {
-		checkedAt = snap.UpdatedAt
-	}
-	return now.Unix()-checkedAt > 15
-}
-
 // readStatusSnapshot 读取 serve 周期写入的状态快照（与 monitor 命令同一数据源）。
-// 当快照文件的绝对路径、大小和修改时间未变时直接克隆内存缓存，避免轮询重复读盘与反序列化。
 func readStatusSnapshot() (statusSnapshot, error) {
-	abs, absErr := filepath.Abs(statusSnapshotFile)
-	info, statErr := os.Stat(statusSnapshotFile)
-	if absErr == nil && statErr == nil && info.Mode().IsRegular() {
-		statusSnapshotMemCache.Lock()
-		if statusSnapshotMemCache.matches(abs, info) {
-			cached := cloneStatusSnapshot(statusSnapshotMemCache.snap)
-			statusSnapshotMemCache.Unlock()
-			return cached, nil
-		}
-		statusSnapshotMemCache.Unlock()
-	}
 	data, err := os.ReadFile(statusSnapshotFile)
 	if err != nil {
 		return statusSnapshot{}, err
@@ -1065,36 +779,15 @@ func readStatusSnapshot() (statusSnapshot, error) {
 	if snap.UpdatedAt <= 0 {
 		return statusSnapshot{}, errors.New("状态快照没有有效更新时间")
 	}
-	if absErr == nil {
-		if freshInfo, freshErr := os.Stat(statusSnapshotFile); statErr == nil && freshErr == nil &&
-			info.ModTime().Equal(freshInfo.ModTime()) && os.SameFile(info, freshInfo) && int64(len(data)) == freshInfo.Size() {
-			statusSnapshotMemCache.Lock()
-			if statusSnapshotMemCache.matches(abs, freshInfo) {
-				snap.checkedAt = statusSnapshotMemCache.snap.checkedAt
-			} else if statusSnapshotMemCache.absPath != abs || statusSnapshotMemCache.snap.checkedAt == 0 {
-				// 保留本进程最后成功落盘的缓存，不用一次并发读盘的结果覆盖它。
-				statusSnapshotMemCache.absPath = abs
-				statusSnapshotMemCache.size = freshInfo.Size()
-				statusSnapshotMemCache.modTimeNano = freshInfo.ModTime().UnixNano()
-				statusSnapshotMemCache.snap = cloneStatusSnapshot(snap)
-				statusSnapshotMemCache.valid = true
-			}
-			statusSnapshotMemCache.Unlock()
-		}
-	}
 	return snap, nil
 }
 
 func summarizeAccounts(accs []accountSnapshot) map[string]int {
 	summary := map[string]int{
 		"total": len(accs), "active": 0, "cooldown": 0,
-		"paidExhausted": 0, "expired": 0, "disabled": 0, "authInvalid": 0, "paused": 0,
+		"paidExhausted": 0, "expired": 0, "disabled": 0, "paused": 0,
 	}
 	for _, a := range accs {
-		if a.State == "auth_invalid" {
-			summary["authInvalid"]++
-			continue
-		}
 		if a.SchedulingEnabled != nil && !*a.SchedulingEnabled {
 			summary["paused"]++
 			continue
@@ -1155,12 +848,16 @@ func handleWebUIStatus(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt: snap.UpdatedAt,
 		Accounts:  snap.Accounts,
 		Models:    snap.Models,
-		Stale:     snap.isStale(time.Now()),
+		Stale:     time.Now().Unix()-snap.UpdatedAt > 15,
 	}
 	if resp.Accounts == nil {
 		resp.Accounts = []accountSnapshot{}
 	}
 	annotateAccountPolicies(resp.Accounts)
+	remarks := accountRemarkMap()
+	for i := range resp.Accounts {
+		resp.Accounts[i].Remark = remarks[resp.Accounts[i].Path]
+	}
 	if resp.Models == nil {
 		resp.Models = []modelStatSnapshot{}
 	}
@@ -1232,7 +929,7 @@ func handleWebUIModels(w http.ResponseWriter, r *http.Request) {
 	writeAdminData(w, r, map[string]any{
 		"source":       modelSourceLabel(modelSourceFromSnapshots(models)),
 		"models":       models,
-		"stale":        snap.isStale(time.Now()),
+		"stale":        time.Now().Unix()-snap.UpdatedAt > 15,
 		"policyMode":   currentModelPolicyMode(),
 		"range":        rangeParam,
 		"rateRevision": rateDisplayRevision(time.Now()),
