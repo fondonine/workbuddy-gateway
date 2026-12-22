@@ -127,18 +127,18 @@ func TestProfileForEdition(t *testing.T) {
 	if p := profileForEdition("intl"); p.Base != "https://www.workbuddy.ai" || p.Origin != "https://www.workbuddy.ai" {
 		t.Errorf("intl profile base/origin unexpected: %+v", p)
 	}
-	if p := profileForEdition("cn"); p.Base != "https://copilot.tencent.com" || p.Platform != "VSCode" {
+	if p := profileForEdition("cn"); p.Base != "https://copilot.tencent.com" || p.Platform != "CLI" {
 		t.Errorf("cn profile base/platform unexpected: %+v", p)
 	}
 }
 
-// 验证各站点上游 URL 构建与旧版常量完全一致（国内站回归）+ 国际站正确
+// 验证各站点上游 URL 构建与预期契约一致（国内站 CLI 2.191.3 / 国际站不变）
 func TestUpstreamProfileURLs(t *testing.T) {
 	cn := profileForEdition("cn")
-	if got := cn.authStateURL(); got != "https://copilot.tencent.com/v2/plugin/auth/state?platform=VSCode" {
+	if got := cn.authStateURL(); got != "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI" {
 		t.Errorf("cn authStateURL = %s", got)
 	}
-	if got := cn.chatURL(); got != "https://www.workbuddy.cn/v2/chat/completions" {
+	if got := cn.chatURL(); got != "https://copilot.tencent.com/v2/chat/completions" {
 		t.Errorf("cn chatURL = %s", got)
 	}
 	if got := cn.tokenRefreshURL(); got != "https://copilot.tencent.com/v2/plugin/auth/token/refresh" {
@@ -1115,22 +1115,32 @@ func TestCheckinAccountCNAndSkipIntl(t *testing.T) {
 	}
 }
 
-// 验证授权失效识别（401/403 / invalid token / 登录过期等）
+// 只把上游明确返回的凭据失效信号认作登录失效，不按 HTTP 401/403 推断。
 func TestIsAuthFailure(t *testing.T) {
 	cases := []struct {
 		status int
 		body   string
 		want   bool
 	}{
-		{401, "{}", true},
-		{403, "{}", true},
+		{401, "{}", false},
+		{403, "", false},
+		{401, "<html>invalid token 12153</html>", false},
+		{401, `{"msg":"unauthorized","request_id":"12153"}`, false},
+		{403, `{"msg":"permission denied"}`, false},
+		{403, `{"code":11140,"msg":"content failed safety review"}`, false},
+		{401, `{"code":"12153"}`, true},
+		{200, `{"code":12153}`, true},
+		{400, `{"error":"invalid_grant"}`, true},
+		{401, `{"error":{"message":"Offline user session not found"}}`, true},
+		{403, `{"msg":"refresh token revoked"}`, true},
 		{400, `{"msg":"invalid token"}`, true},
-		{400, "unauthorized", true},
+		{400, "unauthorized", false},
 		{400, "登录已过期", true},
 		{400, "登录失效，请重新登录", true},
 		{400, "some other error", false},
 		{429, "频率限制", false},
 		{500, "{}", false},
+		{500, `{"msg":"invalid token"}`, false},
 	}
 	for _, c := range cases {
 		if got := isAuthFailure(c.status, c.body); got != c.want {

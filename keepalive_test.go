@@ -153,8 +153,20 @@ func refreshTestServer(t *testing.T, handler func(call int) (int, string)) *http
 		if r.Header.Get("X-Refresh-Token") == "" {
 			t.Error("缺少 X-Refresh-Token")
 		}
-		if got := r.Header.Get("X-Auth-Refresh-Source"); got != "workbuddy" {
+		if got := r.Header.Get("X-Auth-Refresh-Source"); got != "plugin" {
 			t.Errorf("X-Auth-Refresh-Source=%q", got)
+		}
+		if got := r.Header.Get("X-Client-Platform"); got != "linux" {
+			t.Errorf("X-Client-Platform=%q", got)
+		}
+		if got := r.Header.Get("X-Client-Product"); got != "CodeBuddy" {
+			t.Errorf("X-Client-Product=%q", got)
+		}
+		if got := r.Header.Get("User-Agent"); got != "CLI/2.191.3 CodeBuddy/2.191.3" {
+			t.Errorf("User-Agent=%q", got)
+		}
+		if got := r.Header.Get("Origin"); got != "" {
+			t.Errorf("CN refresh must not send Origin, got=%q", got)
 		}
 		status, body := handler(calls)
 		w.WriteHeader(status)
@@ -244,19 +256,21 @@ func TestRefreshPreservesExpiryWhenUpstreamOmitsExpiresIn(t *testing.T) {
 	}
 }
 
-func TestRefreshDisablesOnlyAfterConsecutiveFailures(t *testing.T) {
+func TestRepeatedUnconfirmedRefreshFailuresDoNotDisable(t *testing.T) {
 	chdirTemp(t)
-	// 普通 401（不含会话失效标志）：属于临时失败，不能一次就删凭据。
-	refreshTestServer(t, func(int) (int, string) {
-		return 401, `{"code":10001,"msg":"unauthorized"}`
+	refreshTestServer(t, func(call int) (int, string) {
+		if call == 2 {
+			return 401, `{"code":10001,"msg":"unauthorized"}`
+		}
+		return 401, `<html>401 Authorization Required; request 12153</html>`
 	})
 	acc := newTestAccount(t, "access", "refresh")
-	for i := 1; i < refreshDisableThreshold; i++ {
-		if err := refreshAccountToken(acc, "单元测试"); err == nil {
+	for i := 1; i <= 4; i++ {
+		if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err == nil {
 			t.Fatal("应返回错误")
 		}
-		if acc.Disabled {
-			t.Fatalf("第 %d 次失败就禁用账号，过于激进", i)
+		if acc.Disabled || acc.AuthInvalid {
+			t.Fatalf("第 %d 次临时失败错误停用了账号", i)
 		}
 		if acc.RefreshFailCount != i {
 			t.Fatalf("失败计数=%d want=%d", acc.RefreshFailCount, i)
@@ -265,25 +279,22 @@ func TestRefreshDisablesOnlyAfterConsecutiveFailures(t *testing.T) {
 			t.Fatalf("凭据文件不应被删除: %v", err)
 		}
 	}
-	if err := refreshAccountToken(acc, "单元测试"); err == nil {
-		t.Fatal("应返回错误")
-	}
-	if !acc.Disabled {
-		t.Fatalf("连续 %d 次失败后应判定登录态失效", refreshDisableThreshold)
+	if _, err := os.Stat(markerPath(acc.Path)); !os.IsNotExist(err) {
+		t.Fatal("临时失败不应写入失效标记")
 	}
 }
 
-func TestSessionDeadSignalKeepsCredentialsUntilThreshold(t *testing.T) {
+func TestSessionDeadSignalImmediatelyMarksLoginInvalidAndKeepsCredentials(t *testing.T) {
 	chdirTemp(t)
 	refreshTestServer(t, func(int) (int, string) {
 		return 401, `{"code":12153,"msg":"invalid_grant: Token is not active"}`
 	})
 	acc := newTestAccount(t, "access", "refresh")
-	if err := refreshAccountToken(acc, "单元测试"); err == nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err == nil {
 		t.Fatal("应返回错误")
 	}
-	if acc.Disabled {
-		t.Fatal("首次会话失效只告警，不应立即删除凭据")
+	if !acc.Disabled || !acc.AuthInvalid {
+		t.Fatal("明确会话失效应立即停止调度并标记登录失效")
 	}
 	if _, err := os.Stat(acc.Path); err != nil {
 		t.Fatalf("凭据文件应保留: %v", err)
@@ -291,11 +302,11 @@ func TestSessionDeadSignalKeepsCredentialsUntilThreshold(t *testing.T) {
 	if !strings.Contains(acc.LastRefreshError, "登录态失效") {
 		t.Fatalf("应记录判定类型: %s", acc.LastRefreshError)
 	}
-	for i := 1; i < refreshDisableThreshold; i++ {
-		_ = refreshAccountToken(acc, "单元测试")
+	if _, err := os.Stat(markerPath(acc.Path)); err != nil {
+		t.Fatalf("登录失效标记应写入: %v", err)
 	}
-	if !acc.Disabled {
-		t.Fatalf("连续 %d 次会话失效后应停止调度", refreshDisableThreshold)
+	if acc.RefreshFailCount != 1 {
+		t.Fatalf("明确会话失效只需一次失败即可标记，计数=%d", acc.RefreshFailCount)
 	}
 }
 

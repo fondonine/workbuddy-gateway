@@ -2,6 +2,19 @@
 
 纯 Go、零 CGO 依赖的跨平台单二进制网关，支持国内站与国际站、多账号调度、OpenAI / Anthropic 协议及可选网页控制台。
 
+## 个人定制版（fondonine fork）
+
+本仓库是 [fondonine/workbuddy-gateway](https://github.com/fondonine/workbuddy-gateway)，基于上游 [CangShui/workbuddy-gateway](https://github.com/CangShui/workbuddy-gateway) 二次开发，当前版本 **v1.14.56**。
+
+本定制版保留本地历史版本号线（例如本地 v1.14.49 的“剩余额度最高优先”调度属于定制特性），与上游版本号并不一一对应。上游最新修复会按需移植，并在 [使用手册](docs/user-guide.md) 中记录。
+
+### 定制特性
+
+- **账号调度**：剩余额度最高优先、自适应余额阈值、会话/模型粘性、并发溢出时保留绑定、缓存命中率反馈、长请求缓存预热。
+- **可观测与运维**：日常用量可视化（SVG 环形图）、账号备注、账号健康度、一键签到、运行日志与状态快照写入优化。
+- **协议兼容**：OpenAI / Anthropic 协议、国内/国际双站、身份替换与响应身份还原、多 Harness 出站兼容。
+- **上游同步**：已移植上游 v1.14.49 相关修复，包括国内站 CodeBuddy CLI 2.191.3 出站契约、`401 invalid_token` 单次续期重试、并发刷新共享且迟到的刷新不覆盖重新登录、MiniMax M4 历史推理回传、状态快照空闲写入优化，以及仅在上游明确返回失效信号时才停止调度并保留凭据的登录失效判定。
+
 ## 快速开始
 
 需要 `go.mod` 声明的 Go 1.26.5 或更新工具链。在项目根目录执行：

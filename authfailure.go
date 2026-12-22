@@ -67,7 +67,9 @@ func isUpstreamJSONAuthFailure(status int, err error) bool {
 // 续期错误可能含敏感信息，只返回数字业务码和固定分类。
 func refreshRejectionCode(err error) string {
 	var upstream *upstreamJSONError
-	var env struct { Code json.Number `json:"code"` }
+	var env struct {
+		Code json.Number `json:"code"`
+	}
 	if errors.As(err, &upstream) && json.Unmarshal(upstream.body, &env) == nil {
 		if code, e := env.Code.Int64(); e == nil && code > 0 && code < 1000000 {
 			return env.Code.String()
@@ -81,7 +83,9 @@ func refreshRejectionReason(err error) string {
 	if errors.As(err, &upstream) {
 		body := strings.ToLower(string(upstream.body))
 		for _, reason := range []string{"refresh token revoked", "offline user session not found", "token is not active", "invalid_grant", "invalid token"} {
-			if strings.Contains(body, reason) { return reason }
+			if strings.Contains(body, reason) {
+				return reason
+			}
 		}
 	}
 	return "unspecified"
