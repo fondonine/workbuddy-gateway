@@ -467,6 +467,57 @@ test("首次初始化只弹窗一次，并使用返回的管理Key登录", async
   audit("初始化弹窗与登录通过", {key_length: key.length, saved_to_localStorage: false});
 });
 
+test("免密模式直接进入控制台且轮询不携带管理Key", async () => {
+  const calls = [];
+  const f = fixture(async (route, options) => {
+    calls.push({route, options});
+    if (route === "/admin/api/setup") return response(200, {adminAuthDisabled: true, setupRequired: false, canInitialize: false});
+    if (route === "/admin/api/status") return response(200, {gateway: {}, accounts: []});
+    return response(204, {});
+  });
+  f.session.set("wb_gateway_admin_key", "stale-synthetic-admin");
+  await f.review.discoverSetup();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const statusCall = calls.find(call => call.route === "/admin/api/status");
+  assert.ok(statusCall, "免密进入后应自动读取运行状态");
+  assert.equal(f.review.state.authDisabled, true);
+  assert.equal(f.review.state.apiKey, "");
+  assert.equal(f.session.size, 0);
+  assert.equal(statusCall.options.headers.Authorization, undefined);
+  assert(calls.every(call => call.route === "/admin/api/setup" || call.options.headers.Authorization === undefined),
+    "免密模式所有管理请求都不应发送 Authorization");
+  assert(!f.element("tabs").classList.contains("hidden"));
+  assert(!f.element("dashboard").classList.contains("hidden"));
+  assert(f.element("adminKeyField").classList.contains("hidden"));
+  assert(f.element("saveKey").classList.contains("hidden"));
+  assert(f.element("logout").classList.contains("hidden"));
+  assert(f.element("setupPanel").classList.contains("hidden"));
+  audit("免密直达与无凭据轮询通过");
+});
+
+test("配置页关闭管理密码后立即切换为免密访问", async () => {
+  const disabledConfig = JSON.stringify({gateway: {adminKey: "synthetic-admin-key", adminAuthEnabled: false}}, null, 2);
+  const f = configFixture(async (route, options) => {
+    if (route === "/admin/api/config-edit" && options.method === "POST") {
+      return response(200, {saved: true, adminKeyChanged: false, adminAuthDisabled: true,
+        settings: {adminAuthDisabled: true, restartRequired: false}});
+    }
+    return null;
+  });
+  await openConfigEditor(f);
+  f.element("configEditor").value = disabledConfig;
+  await f.review.saveConfigEditor();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.review.state.authDisabled, true);
+  assert.equal(f.review.state.apiKey, "");
+  assert.equal(f.session.size, 0);
+  assert(!f.element("dashboard").classList.contains("hidden"));
+  assert(f.element("adminKeyField").classList.contains("hidden"));
+  assert.match(f.element("alert").textContent, /关闭管理密码验证/);
+  audit("配置页切换免密直达通过");
+});
+
 test("没有API Key时阻止开启；关闭开关可以保存", async () => {
   const calls = [];
   const f = fixture(async (route, options) => {

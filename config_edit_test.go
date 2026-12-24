@@ -242,6 +242,38 @@ func TestConfigEditorAdminKeyChangeAndRemovalConfirmation(t *testing.T) {
 	}
 }
 
+func TestConfigEditorTogglesAdminPasswordWithoutAffectingSessionGuard(t *testing.T) {
+	isolatePolicies(t)
+	disabledConfig := `{"gateway":{"apiPort":8317,"webPort":8316,"adminKey":"feature-admin-key","adminAuthEnabled":false,"apiKeyEnabled":false}}`
+	writeRuntimeFixture(t, disabledConfig)
+	if err := loadRuntimeConfig(runtimeConfigFile); err != nil {
+		t.Fatal(err)
+	}
+	handler := newWebUIHandler()
+	if w := adminRequest(handler, http.MethodGet, "/admin/api/config-edit?acknowledged=1", "", ""); w.Code != http.StatusOK {
+		t.Fatalf("免密模式无法加载配置编辑: status=%d body=%s", w.Code, w.Body.String())
+	}
+	enabledConfig := strings.Replace(disabledConfig, `"adminAuthEnabled":false`, `"adminAuthEnabled":true`, 1)
+	w := adminRequest(handler, http.MethodPost, "/admin/api/config-edit", "feature-admin-key",
+		editorRequestBody(t, configRevision([]byte(disabledConfig)), enabledConfig, false))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"adminAuthDisabled":false`) {
+		t.Fatalf("免密模式保存并重新启用密码失败: status=%d body=%s", w.Code, w.Body.String())
+	}
+	persisted, err := os.ReadFile(runtimeConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := adminRequest(handler, http.MethodPost, "/admin/api/config-edit", "feature-admin-key",
+		editorRequestBody(t, configRevision(persisted), disabledConfig, false)); w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), `"adminAuthDisabled":true`) ||
+		strings.Contains(w.Body.String(), `"adminKeyChanged":true`) {
+		t.Fatalf("已登录模式关闭密码失败: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w := adminRequest(handler, http.MethodGet, "/admin/api/settings", "", ""); w.Code != http.StatusOK {
+		t.Fatalf("配置编辑关闭密码后仍要求登录: status=%d", w.Code)
+	}
+}
+
 func TestConfigEditorApplyFailureRestoresDiskAndRuntime(t *testing.T) {
 	isolateAdminFeatures(t)
 	handler := newWebUIHandler()

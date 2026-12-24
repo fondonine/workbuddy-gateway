@@ -244,7 +244,7 @@ func saveLogRetention(days int, trace string) error {
 	defer runtimeConfigMu.Unlock()
 	gatewayConfigMu.Lock()
 	doc, gateway, old, err := readGatewayDocumentLocked()
-	if err == nil && (cfg.AdminKey == "" || gateway.AdminKey != cfg.AdminKey) {
+	if err == nil && gatewaySessionGuardFailed(gateway) {
 		err = errConfigChange
 	}
 	gatewayConfigMu.Unlock()

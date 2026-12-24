@@ -296,6 +296,67 @@ func TestGatewayAPIKeyToggleAndRoleSeparation(t *testing.T) {
 	}
 }
 
+func TestGatewayAdminAuthCanBeDisabledWithoutAffectingModelAPI(t *testing.T) {
+	isolatePolicies(t)
+	writeRuntimeFixture(t, `{"gateway":{"apiPort":8317,"webPort":8316,"adminKey":"synthetic-admin","adminAuthEnabled":false,"apiKeyEnabled":true,"apiKey":"synthetic-api"}}`)
+	if err := loadRuntimeConfig(runtimeConfigFile); err != nil {
+		t.Fatal(err)
+	}
+	if !currentAdminAuthDisabled() {
+		t.Fatal("adminAuthEnabled=false was not applied")
+	}
+	web := newWebUIHandler()
+	for _, route := range []string{"/admin/api/status", "/admin/api/models", "/admin/api/settings"} {
+		if w := adminRequest(web, http.MethodGet, route, "", ""); w.Code == http.StatusUnauthorized ||
+			route == "/admin/api/settings" && w.Code != http.StatusOK {
+			t.Fatalf("无密码访问 %s 状态码=%d", route, w.Code)
+		}
+	}
+	setup := adminRequest(web, http.MethodGet, "/admin/api/setup", "", "")
+	var setupBody map[string]any
+	if setup.Code != http.StatusOK || json.Unmarshal(setup.Body.Bytes(), &setupBody) != nil ||
+		setupBody["adminAuthDisabled"] != true || setupBody["setupRequired"] != false {
+		t.Fatalf("免密状态未返回给前端: status=%d body=%s", setup.Code, setup.Body.String())
+	}
+	if w := adminRequest(web, http.MethodPost, "/admin/api/setup", "", "{}"); w.Code != http.StatusConflict {
+		t.Fatalf("免密状态仍允许生成管理 Key: status=%d", w.Code)
+	}
+	noMarker := httptest.NewRequest(http.MethodPost, "http://localhost/admin/api/settings", strings.NewReader(`{"apiKeyEnabled":false}`))
+	noMarker.Header.Set("Authorization", "Bearer synthetic-admin")
+	noMarkerRec := httptest.NewRecorder()
+	web.ServeHTTP(noMarkerRec, noMarker)
+	if noMarkerRec.Code != http.StatusForbidden {
+		t.Fatalf("免密模式绕过了同源写保护: status=%d", noMarkerRec.Code)
+	}
+	const testAPIKey = "synth" + "-model-" + "credential"
+	settingsBody := `{"apiKeyEnabled":true,"apiKey":"` + testAPIKey + `"}`
+	if w := adminRequest(web, http.MethodPost, "/admin/api/settings", "", settingsBody); w.Code != http.StatusOK {
+		t.Fatalf("免密模式无法保存其他设置: status=%d body=%s", w.Code, w.Body.String())
+	}
+	persisted, err := os.ReadFile(runtimeConfigFile)
+	if err != nil || !bytes.Contains(persisted, []byte(`"adminAuthEnabled": false`)) {
+		t.Fatalf("免密开关未持久化: %v", err)
+	}
+	api := newAPIHandler()
+	if code := adminRequest(api, http.MethodPost, "/v1/messages/count_tokens", "", `{"messages":[]}`).Code; code != http.StatusUnauthorized {
+		t.Fatalf("关闭管理密码意外关闭模型 API 鉴权: status=%d", code)
+	}
+	if code := adminRequest(api, http.MethodPost, "/v1/messages/count_tokens", testAPIKey, `{"messages":[]}`).Code; code != http.StatusOK {
+		t.Fatalf("模型 API Key 未生效: status=%d", code)
+	}
+	writeRuntimeFixture(t, `{"gateway":{"apiPort":8317,"webPort":8316,"adminKey":"synthetic-admin","adminAuthEnabled":true,"apiKeyEnabled":true,"apiKey":"`+testAPIKey+`"}}`)
+	watcher := runtimeConfigWatcher{}
+	if !watcher.reload() {
+		t.Fatal("重新启用管理密码的配置未热加载")
+	}
+	if w := adminRequest(web, http.MethodGet, "/admin/api/status", "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("重新启用后无 Key 仍可访问: status=%d", w.Code)
+	}
+	if w := adminRequest(web, http.MethodGet, "/admin/api/status", "synthetic-admin", ""); w.Code == http.StatusUnauthorized {
+		t.Fatalf("重新启用后正确管理 Key 被拒绝: status=%d", w.Code)
+	}
+}
+
 func TestGatewaySettingsFailurePreservesActiveKey(t *testing.T) {
 	isolatedGatewayConfig(t)
 	web := newWebUIHandler()

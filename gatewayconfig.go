@@ -17,13 +17,24 @@ const (
 	defaultWebPort = 8316
 )
 
-// Key 按用户配置以明文落盘；APIKeyEnabled 只影响模型 API，绝不能关闭管理鉴权。
+// Key 按用户配置以明文落盘；APIKeyEnabled 只影响模型 API，AdminAuthEnabled 独立控制控制台管理密码。
 type gatewayFileConfig struct {
-	APIPort       int    `json:"apiPort"`
-	WebPort       int    `json:"webPort"`
-	AdminKey      string `json:"adminKey"`
-	APIKeyEnabled bool   `json:"apiKeyEnabled"`
-	APIKey        string `json:"apiKey"`
+	APIPort          int    `json:"apiPort"`
+	WebPort          int    `json:"webPort"`
+	AdminKey         string `json:"adminKey"`
+	AdminAuthEnabled *bool  `json:"adminAuthEnabled,omitempty"`
+	APIKeyEnabled    bool   `json:"apiKeyEnabled"`
+	APIKey           string `json:"apiKey"`
+}
+
+func (g gatewayFileConfig) adminAuthEnabled() bool {
+	return g.AdminAuthEnabled == nil || *g.AdminAuthEnabled
+}
+
+// gatewaySessionGuardFailed 在管理 Key 已启用且运行中的 Key 与磁盘不一致时阻断合并写入。
+// 调用方必须持有 gatewayConfigMu。
+func gatewaySessionGuardFailed(g gatewayFileConfig) bool {
+	return g.adminAuthEnabled() && (cfg.AdminKey == "" || g.AdminKey != cfg.AdminKey)
 }
 
 type gatewayValidationError string
@@ -102,6 +113,12 @@ func currentAdminKey() string {
 	gatewayConfigMu.RLock()
 	defer gatewayConfigMu.RUnlock()
 	return cfg.AdminKey
+}
+
+func currentAdminAuthDisabled() bool {
+	gatewayConfigMu.RLock()
+	defer gatewayConfigMu.RUnlock()
+	return !gatewaySettings.adminAuthEnabled()
 }
 
 // readGatewayDocumentLocked 保留其他配置段，不将提示词/账号规则重新构造为默认值。
@@ -183,7 +200,7 @@ func persistGatewayConfigLocked(doc map[string]json.RawMessage, g gatewayFileCon
 	setGatewayKeysLocked(g)
 	// 本函数只应用 gateway 段；强制下轮完整重载其他外部编辑的配置。
 	runtimeHasAppliedHash = false
-	log.Printf("[管理配置] traceId=%s 结果=保存成功 API鉴权启用=%t 实际API端口=%d 实际Web端口=%d 说明=后续请求使用新鉴权状态，管理鉴权始终独立启用；监听端口已热切换，旧连接保留", trace, g.APIKeyEnabled, cfg.Port, cfg.WebPort)
+	log.Printf("[管理配置] traceId=%s 结果=保存成功 API鉴权启用=%t 实际API端口=%d 实际Web端口=%d 说明=后续请求使用新鉴权状态，管理密码独立由adminAuthEnabled控制；监听端口已热切换，旧连接保留", trace, g.APIKeyEnabled, cfg.Port, cfg.WebPort)
 	return nil
 }
 
@@ -258,7 +275,7 @@ func saveGatewaySettings(enabled *bool, key string, apiPort, webPort *int, trace
 	if err != nil {
 		return err
 	}
-	if cfg.AdminKey == "" || g.AdminKey != cfg.AdminKey {
+	if gatewaySessionGuardFailed(g) {
 		return errConfigChange
 	}
 	if enabled != nil {
@@ -302,6 +319,8 @@ func gatewaySettingsView() map[string]any {
 		"apiKeyEnabled":      cfg.APIKey != "",
 		"apiKeyConfigured":   gatewaySettings.APIKey != "",
 		"adminKeyConfigured": cfg.AdminKey != "",
+		"adminAuthEnabled":   gatewaySettings.adminAuthEnabled(),
+		"adminAuthDisabled":  !gatewaySettings.adminAuthEnabled(),
 		"apiPort":            actualAPI, "webPort": actualWeb,
 		"configuredApiPort": gatewaySettings.APIPort,
 		"configuredWebPort": gatewaySettings.WebPort,

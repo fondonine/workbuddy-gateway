@@ -3,6 +3,7 @@
     "apiPort": 8317,
     "webPort": 8316,
     "adminKey": "",
+    "adminAuthEnabled": true,
     "apiKeyEnabled": false,
     "apiKey": ""
   },

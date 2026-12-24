@@ -4,7 +4,7 @@
 
 ## 个人定制版（fondonine fork）
 
-本仓库是 [fondonine/workbuddy-gateway](https://github.com/fondonine/workbuddy-gateway)，基于上游 [CangShui/workbuddy-gateway](https://github.com/CangShui/workbuddy-gateway) 二次开发，当前版本 **v1.14.56**。
+本仓库是 [fondonine/workbuddy-gateway](https://github.com/fondonine/workbuddy-gateway)，基于上游 [CangShui/workbuddy-gateway](https://github.com/CangShui/workbuddy-gateway) 二次开发，当前版本 **v1.14.57**。
 
 本定制版保留本地历史版本号线（例如本地 v1.14.49 的“剩余额度最高优先”调度属于定制特性），与上游版本号并不一一对应。上游最新修复会按需移植，并在 [使用手册](docs/user-guide.md) 中记录。
 

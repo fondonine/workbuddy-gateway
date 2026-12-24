@@ -70,6 +70,8 @@ func TestConfigExampleCoversEveryRuntimeField(t *testing.T) {
 	}
 	exampleSchema := runtimeFileConfig{}
 	exampleSchema.Models.Accounts = map[string]modelAccountFileConfig{"all": {}}
+	adminAuthEnabled := true
+	exampleSchema.Gateway.AdminAuthEnabled = &adminAuthEnabled
 	identityEnabled := true
 	identityResponseRestore := false
 	exampleSchema.Identity = runtimeIdentityConfig{Enabled: &identityEnabled, Target: "WorkBuddy",

@@ -54,6 +54,8 @@
 
 **v1.14.56**：移植上游 v1.14.49 相关修复：国内站改用 CodeBuddy CLI 2.191.3 出站契约（权威 `copilot.tencent.com` 登录/刷新与对话请求头）；遇到 `401 invalid_token` 时刷新访问令牌并原账号重试一次，并发请求共享同一次刷新，迟到的刷新结果不会覆盖重新登录后的新凭据；刷新被上游明确拒绝时立即停止调度并保留凭据等待重新登录，未确认的 401/403 不再被误判为登录失效。同时回传 MiniMax M4 工具调用历史推理，并减少空闲时状态快照重复写入。
 
+**v1.14.57**：新增 `gateway.adminAuthEnabled`（默认 `true`）。设为 `false` 后网页控制台免密直达，`/admin/api/*` 不再要求管理 Key，前端自动隐藏登录控件；同源写保护、模型 API 鉴权与其余配置规则不受影响。把该字段改回 `true` 即可恢复管理 Key 验证。
+
 **同时支持两个上游站点**（同一套 `/v2/plugin/*` 协议，凭据按站点隔离，账号池可混挂调度）：
 
 | 站点 | 上游 | 登录方式 | 登录命令 |
@@ -160,6 +162,7 @@ workbuddy-gateway serve -webui -allow-price-probes
     "apiPort": 8317,
     "webPort": 8316,
     "adminKey": "",
+    "adminAuthEnabled": true,
     "apiKeyEnabled": false,
     "apiKey": ""
   }
@@ -171,10 +174,11 @@ workbuddy-gateway serve -webui -allow-price-probes
 | `apiPort` | `8317` | 模型 API 监听端口，省略或 `0` 使用默认值；也可用 `-port` 临时覆盖 |
 | `webPort` | `8316` | 网页控制台监听端口，省略或 `0` 使用默认值；仅在显式 `-webui` 时监听 |
 | `adminKey` | `""` | 网页控制台管理 Key，有两种设置方式：**① 页面一键生成**——为空时在服务器本机（或 SSH 本地端口转发）打开网页，生成 32 字符随机 Key 写入本文件，并在弹窗中**仅展示一次**；**② 手动编辑本文件**——直接把本字段改成任意随机字符串（建议 32 位），保存后约 1 秒热生效。设置完成后可从其他设备用该 Key 登录 |
+| `adminAuthEnabled` | `true` | 是否要求管理 Key 才能进入网页控制台和调用 `/admin/api/*`。设为 `false` 时免密直达，适合只在本机或可信内网使用；改回 `true` 立即恢复验证。省略该字段时仍按 `true` 处理 |
 | `apiKeyEnabled` | `false` | 模型 API 是否校验 Key。关闭时不带 Key 或任意 Key 均可调用模型；开启时必须匹配 `apiKey` |
 | `apiKey` | `""` | 模型 API Key。开启校验时必须非空；关闭时保留原值，重新开启即可继续使用 |
 
-网页控制台也可在「访问设置」页切换 `apiKeyEnabled` 并设置 `apiKey`，保存后立即生效并写回本文件。`gateway.apiPort` / `gateway.webPort` 也支持热切换：先校验并绑定新端口，再关闭旧监听；已有连接和正在输出的流不主动中断。管理 Key 与模型 API Key **相互独立**：关闭模型 API 鉴权不会关闭管理鉴权，模型 API Key 也不能登录网页控制台。为避免他人抢先生成，**页面一键生成**管理 Key 只允许本机访问；**手动编辑 `config.json` 设置 `gateway.adminKey`** 不受此限制，效果与一键生成完全相同。
+网页控制台也可在「访问设置」页切换 `apiKeyEnabled` 并设置 `apiKey`，保存后立即生效并写回本文件。`gateway.apiPort` / `gateway.webPort` 也支持热切换：先校验并绑定新端口，再关闭旧监听；已有连接和正在输出的流不主动中断。管理 Key 与模型 API Key **相互独立**：关闭模型 API 鉴权不会关闭管理鉴权，模型 API Key 也不能登录网页控制台；只有显式设置 `gateway.adminAuthEnabled: false` 才会关闭控制台密码验证。为避免他人抢先生成，**页面一键生成**管理 Key 只允许本机访问；**手动编辑 `config.json` 设置 `gateway.adminKey`** 不受此限制，效果与一键生成完全相同。
 
 > **升级顺序（重要）**：新版本能读取不含 `gateway` 段的旧配置，但**旧版本二进制遇到含 `gateway` 段的新配置会启动失败**（`json: unknown field "gateway"`）。请**先替换二进制、再添加 `gateway` 配置**。
 
@@ -486,7 +490,7 @@ workbuddy-gateway serve -keepalive-hours ""
 | 配置 | 生效方式 |
 |---|---|
 | 模型名单、`models.accounts`（含 `all`） | 热生效，控制后续调度 |
-| `gateway.adminKey` / `apiKeyEnabled` / `apiKey` | 热生效；管理 Key 改变后需使用新 Key 登录 |
+| `gateway.adminKey` / `adminAuthEnabled` / `apiKeyEnabled` / `apiKey` | 热生效；管理密码启用时 Key 改变后需使用新 Key 登录，`adminAuthEnabled:false` 立即切换为免密直达 |
 | `concurrent.MaxAcc` / `MaxGlobal` | 热生效；新请求立即按新并发上限排队，已有请求不中断 |
 | `systemPrompt` / `identity` / `debug.enabled` / `debug.fullRequests` | 热生效；仅影响后续请求 |
 | `logs.retentionDays` | 热生效；下一次清理调度立即使用新保留天数 |
@@ -600,7 +604,7 @@ workbuddy-gateway serve -models-refresh 0
 | GET | `/health`、`/ping` | 健康检查，返回 `version`、`model_count`、`model_source` |
 | POST | `/admin/probe` | 供 `probe` 命令调用，**仅接受回环来源** |
 | GET | `/ui/` | 网页控制台静态页面（独立端口，仅 `-webui` 启用时存在） |
-| GET | `/admin/api/*` | 网页控制台数据接口（独立端口，仅 `-webui` 启用时存在，需管理 Key） |
+| GET | `/admin/api/*` | 网页控制台数据接口（独立端口，仅 `-webui` 启用时存在，默认需管理 Key，`gateway.adminAuthEnabled:false` 时免密） |
 | GET | `/` | 简单文本说明 |
 
 从 v1.13.15 起，Responses `function_call_output.output` 支持文本和图片内容块数组：
@@ -877,7 +881,7 @@ systemctl restart workbuddy-gateway
 | 项 | 说明 |
 |---|---|
 | 入口 | `GET /ui/`（独立管理端口，静态外壳不含任何数据） |
-| 数据接口 | `GET /admin/api/status`、`/admin/api/models`、`/admin/api/logs`、`/admin/api/config`、`/admin/api/tasks`，**一律需要 `Authorization: Bearer <adminKey>`** |
+| 数据接口 | `GET /admin/api/status`、`/admin/api/models`、`/admin/api/logs`、`/admin/api/config`、`/admin/api/tasks`，默认**一律需要 `Authorization: Bearer <adminKey>`**；仅当 `gateway.adminAuthEnabled: false` 时免密 |
 | 写入接口 | `POST /admin/api/setup`（仅本机首次生成管理 Key）、`POST /admin/api/settings`（模型 API 鉴权与端口）、`POST /admin/api/account-toggle` / `model-toggle`（账号/模型开关）、`POST /admin/api/credential-edit`（凭据 JSON）、`POST /admin/api/log-settings` / `log-cleanup`（保留设置与过期清理） |
 | 页面 | 总览（用量趋势、账号池健康度与日志告警）、每日用量（按北京时间自然日展示各账号调用各模型的 Token 与积分）、账号池（全局调度开关）、模型列表（启停开关，含停用模型）、日志（保留天数与清理）、配置（Key 脱敏预览；确认警告后可编辑完整配置，systemPrompt 正文直接展示）、定时任务（只读日志视图）、访问设置（鉴权与端口编辑）。网页不再提供凭据列表或编辑器 |
 | 数据来源 | 复用 `serve` 的状态快照、完整模型目录、`logs/` 日志与本地配置/凭据文件；开关受控写入配置并应用原有调度过滤 |
@@ -921,7 +925,7 @@ systemctl restart workbuddy-gateway
 - 「校验并保存」通过 `POST /admin/api/config-edit` 提交 `content`、读取时的 SHA-256 `revision` 和 `acknowledged: true`。配置最大 1 MiB，必须是符合既有字段及类型规则的单个 JSON 对象；拒绝将 `[REDACTED]` 当作 Key。读取后被其他网页操作或服务器修改过的配置返回 `409`，不覆盖新版本；网页保留输入供核对，重新加载前提示丢弃未保存修改。
 - 保存完整配置等效于直接修改服务器文件：`config.json` 内的全部字段都会热应用，包括监听端口；日志保留规则可能触发不可撤销的删除。管理 Key 改变后退出旧会话、要求重新登录；清空管理 Key 需额外确认并提交 `confirmAdminKeyRemoval: true`，之后需在服务器本机重新设置。配置写入、端口绑定或热应用失败会尽力恢复旧文件与旧监听，日志只记录阶段、结果和长度，不记录正文或 Key。
 - 「日志」页通过 `GET/POST /admin/api/log-settings` 读写 `logs.retentionDays`，通过 `POST /admin/api/log-cleanup`（空 JSON 对象）清理过期日志，返回删除数量、回收字节、正在写入跳过数量与失败数量。
-- 所有新接口均需要独立管理 Key，并复用同源校验和 TraceID 落盘审计；模型 API Key 不能编辑凭据、修改端口或清理日志。
+- 所有新接口默认需要独立管理 Key，并复用同源校验和 TraceID 落盘审计；模型 API Key 不能编辑凭据、修改端口或清理日志。显式关闭 `gateway.adminAuthEnabled` 后仅跳过管理 Key 校验，同源校验和 TraceID 审计仍保留。
 
 - 未启用 `-webui` 时，管理端口不监听，`/ui` 与 `/admin/api/*` 也不注册路由。
 - **管理 Key 的两种设置方式**（二选一即可）：
@@ -929,6 +933,7 @@ systemctl restart workbuddy-gateway
    2. **手动编辑配置文件**：直接在服务器上编辑 `config.json`，把 `gateway.adminKey` 设为你自己的随机字符串（建议 32 位），保存后约 1 秒生效。此方式不需要本机访问，也不需要页面操作；登录时填写该字符串即可。
 - `/admin/api/logs` 只允许读取 `logs/` 下命名受限的普通、调试、部署和前端审计日志，拒绝任意路径与目录穿越；返回日志先做秘密值脱敏，且单次读取有约 1 MiB 的扫描预算，超长单行会被省略。
 - 前端为原生 HTML/CSS/JS，通过 `go:embed` 嵌入二进制，无额外构建步骤与运行时依赖；管理 Key 只保存在当前标签页的 `sessionStorage`，验证成功后才保存。
+- 免密模式由 `config.json` 的 `gateway.adminAuthEnabled: false` 开启，前端从 `/admin/api/setup` 的 `adminAuthDisabled` 字段识别并直接进入总览，不发送 `Authorization` 头，也不把任何 Key 写入浏览器存储。配置页切回 `true`（或删除该字段）后，下一次保存即恢复密码登录。
 - 状态快照缺失或损坏时接口返回 `503`，页面保留上次数据并提示，不会把读取失败显示成零账号。
 
 ---

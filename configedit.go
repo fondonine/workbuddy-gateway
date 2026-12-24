@@ -94,11 +94,15 @@ func handleWebUIConfigEdit(w http.ResponseWriter, r *http.Request) {
 	runtimeConfigMu.Lock()
 	defer runtimeConfigMu.Unlock()
 	// 请求可能在等待配置锁时遇到管理 Key 轮换，锁内必须再次校验。
-	key := currentAdminKey()
-	if key == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
-		log.Printf("[配置编辑] traceId=%s 阶段=锁内鉴权 结果=拒绝 状态码=401 说明=管理Key已变化，未读取或写入配置", trace)
-		writeJSONError(w, http.StatusUnauthorized, "管理 Key 已变化，请重新登录")
-		return
+	requestKey := ""
+	if !currentAdminAuthDisabled() {
+		key := currentAdminKey()
+		if key == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
+			log.Printf("[配置编辑] traceId=%s 阶段=锁内鉴权 结果=拒绝 状态码=401 说明=管理Key已变化，未读取或写入配置", trace)
+			writeJSONError(w, http.StatusUnauthorized, "管理 Key 已变化，请重新登录")
+			return
+		}
+		requestKey = key
 	}
 	old, err := readConfigEditorDocument()
 	if err != nil {
@@ -106,7 +110,7 @@ func handleWebUIConfigEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 有效磁盘配置已修改管理 Key、但热加载尚未执行时，不能用旧会话覆盖它。
-	if onDisk, err := parseRuntimeConfig(old); err == nil && onDisk.Gateway.AdminKey != key {
+	if onDisk, err := parseRuntimeConfig(old); err == nil && onDisk.Gateway.adminAuthEnabled() && onDisk.Gateway.AdminKey != requestKey {
 		writeAdminOperationError(w, r, "配置编辑", errConfigChange)
 		return
 	}
@@ -127,7 +131,6 @@ func handleWebUIConfigEdit(w http.ResponseWriter, r *http.Request) {
 		writeAdminOperationError(w, r, "配置编辑校验", err)
 		return
 	}
-	adminKeyChanged := c.Gateway.AdminKey != key
 	if c.Gateway.AdminKey == "" && !input.ConfirmAdminKeyRemoval {
 		writeAdminOperationError(w, r, "配置编辑校验", gatewayValidationError("清空 gateway.adminKey 会使管理登录不可用，必须额外确认；可在服务器本机重新设置"))
 		return
@@ -151,17 +154,20 @@ func handleWebUIConfigEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	var doc map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(input.Content), &doc) // 已由完整配置校验保证单个对象和字段类型。
-	log.Printf("[配置编辑] traceId=%s 阶段=保存 旧字节=%d 新字节=%d 管理Key变化=%t API鉴权启用=%t 配置API端口=%d 配置Web端口=%d 说明=校验通过，先落盘再热应用；不记录JSON正文或Key", trace, len(old), len(input.Content), adminKeyChanged, c.Gateway.APIKeyEnabled, c.Gateway.APIPort, c.Gateway.WebPort)
+	log.Printf("[配置编辑] traceId=%s 阶段=保存 旧字节=%d 新字节=%d 管理密码启用=%t API鉴权启用=%t 配置API端口=%d 配置Web端口=%d 说明=校验通过，先落盘再热应用；不记录JSON正文或Key", trace, len(old), len(input.Content), c.Gateway.adminAuthEnabled(), c.Gateway.APIKeyEnabled, c.Gateway.APIPort, c.Gateway.WebPort)
 	if err := persistRuntimeDocument(doc, old, trace); err != nil {
 		log.Printf("[配置编辑] traceId=%s 阶段=落盘或应用 结果=失败 异常类型=%T 原因=%s 正文已省略=true", trace, err, safeDebugError(err))
 		writeAdminOperationError(w, r, "配置编辑保存", errors.New("配置保存或应用失败，请检查文件权限及服务器日志；未完成更新"))
 		return
 	}
 	settings := gatewaySettingsView()
+	adminAuthDisabled := settings["adminAuthDisabled"] == true
+	adminKeyChanged := !adminAuthDisabled && c.Gateway.AdminKey != requestKey
 	log.Printf("[配置编辑] traceId=%s 结果=保存成功 管理Key变化=%t 管理Key清空=%t 监听未切换=%t 说明=后续请求使用完整新配置；新监听绑定成功后旧连接仍可完成，原文未记录", trace, adminKeyChanged, c.Gateway.AdminKey == "", settings["restartRequired"])
 	writeJSON(w, http.StatusOK, map[string]any{
 		"saved": true, "revision": hex.EncodeToString(runtimeAppliedHash[:]),
 		"adminKeyChanged": adminKeyChanged, "adminKeyCleared": c.Gateway.AdminKey == "",
-		"settings": settings,
+		"adminAuthDisabled": adminAuthDisabled,
+		"settings":          settings,
 	})
 }

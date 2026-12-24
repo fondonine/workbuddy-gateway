@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	version = "1.14.56"
+	version = "1.14.57"
 
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
 	statusSnapshotFile  = "workbuddy-status.json"
@@ -3864,8 +3864,12 @@ func runServe() {
 		fmt.Printf("   API 鉴权:      未启用 (任何客户端均可直连)\n")
 	}
 	if cfg.WebUI {
-		fmt.Printf("   网页控制台:    已启用 http://%s/ui/ (独立管理 Key)\n", servers[1].Addr)
-		if currentAdminKey() == "" {
+		if currentAdminAuthDisabled() {
+			fmt.Printf("   网页控制台:    已启用 http://%s/ui/ (已关闭管理密码验证)\n", servers[1].Addr)
+		} else {
+			fmt.Printf("   网页控制台:    已启用 http://%s/ui/ (独立管理 Key)\n", servers[1].Addr)
+		}
+		if !currentAdminAuthDisabled() && currentAdminKey() == "" {
 			fmt.Println("   管理初始化:    请在本机或 SSH 隧道打开网页生成管理 Key，保存成功后仅弹窗展示一次")
 		}
 	} else {

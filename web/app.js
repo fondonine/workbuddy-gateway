@@ -12,6 +12,7 @@
 
   var state = {
     apiKey: sessionStorage.getItem(KEY_STORAGE) || "",
+    authDisabled: false,
     activeTab: "overview",
     lastStatus: null,
     lastModels: null,
@@ -66,6 +67,10 @@
   };
 
   function $(id) { return document.getElementById(id); }
+
+  function hasAdminAccess() {
+    return state.authDisabled || !!state.apiKey;
+  }
 
   function esc(v) {
     return String(v === undefined || v === null ? "" : v)
@@ -203,13 +208,14 @@
   }
 
   function reportUIEvent(event, path, status, trace, enabled) {
-    if (!state.apiKey || path === "/admin/api/setup") return;
+    if (!hasAdminAccess() || path === "/admin/api/setup") return;
     var record = {event: event, route: path.split("?")[0], status: status};
     if (typeof enabled === "boolean") record.enabled = enabled;
+    var headers = {"Content-Type": "application/json", "X-Workbuddy-Admin": "1", "X-Trace-ID": trace};
+    if (state.apiKey) headers["Authorization"] = "Bearer " + state.apiKey;
     fetch("/admin/api/client-events", {
       method: "POST",
-      headers: {"Authorization": "Bearer " + state.apiKey, "Content-Type": "application/json",
-        "X-Workbuddy-Admin": "1", "X-Trace-ID": trace},
+      headers: headers,
       body: JSON.stringify(record)
     }).catch(function () { /* 原请求失败仍由服务端审计记录，不递归发送失败事件。 */ });
   }
@@ -308,6 +314,8 @@
       var resp = result.resp;
       if (resp.status === 401) {
         state.apiKey = "";
+        state.authDisabled = false;
+        setAdminAuthControls(false);
         sessionStorage.removeItem(KEY_STORAGE);
         lockDashboard();
         setConn("鉴权失败 (401)", "danger");
@@ -448,7 +456,7 @@
   }
 
   function loadAccountAlerts() {
-    if (!state.apiKey || state.accountAlertsPending || Date.now() - state.accountAlertsLastPoll < 10000) return Promise.resolve();
+    if (!hasAdminAccess() || state.accountAlertsPending || Date.now() - state.accountAlertsLastPoll < 10000) return Promise.resolve();
     var generation = state.accountAlertsGeneration, key = state.apiKey;
     state.accountAlertsPending = true;
     state.accountAlertsLastPoll = Date.now();
@@ -1178,7 +1186,7 @@
   }
 
   function loadDaily(force) {
-    if (!state.apiKey || state.dailyPending || (!force && Date.now() - state.dailyLastPoll < 10000)) return Promise.resolve();
+    if (!hasAdminAccess() || state.dailyPending || (!force && Date.now() - state.dailyLastPoll < 10000)) return Promise.resolve();
     state.dailyPending = true;
     var version = state.dailyVersion, key = state.apiKey;
     var params = ["period=day"];
@@ -1208,7 +1216,7 @@
       }
     }).then(function () {
       state.dailyPending = false;
-      if (version !== state.dailyVersion && state.apiKey) return loadDaily(true);
+      if (version !== state.dailyVersion && hasAdminAccess()) return loadDaily(true);
     });
   }
 
@@ -1225,7 +1233,7 @@
   }
 
   function loadStats(force) {
-    if (!state.apiKey || state.statsPending || (!force && Date.now() - state.statsLastPoll < 10000)) return Promise.resolve();
+    if (!hasAdminAccess() || state.statsPending || (!force && Date.now() - state.statsLastPoll < 10000)) return Promise.resolve();
     state.statsPending = true;
     var version = state.statsVersion, key = state.apiKey;
     var params = ["period=" + encodeURIComponent($("statsPeriod").value || "day")];
@@ -1253,7 +1261,7 @@
       if (version === state.statsVersion && key === state.apiKey) $("statsInfo").textContent = "统计读取失败，图表保留上次结果；请检查筛选日期或稍后重试。";
     }).then(function () {
       state.statsPending = false;
-      if (version !== state.statsVersion && state.apiKey) return loadStats(true);
+      if (version !== state.statsVersion && hasAdminAccess()) return loadStats(true);
     });
   }
 
@@ -1579,7 +1587,7 @@
   }
 
   function pollAddAccount(force) {
-    if (!state.addAccountId || !state.apiKey) return Promise.resolve();
+    if (!state.addAccountId || !hasAdminAccess()) return Promise.resolve();
     if (!force && Date.now() - state.addAccountPoll < 2000) return Promise.resolve();
     state.addAccountPoll = Date.now();
     var id = state.addAccountId;
@@ -1641,7 +1649,7 @@
   }
 
   function editAccountRemark(btn) {
-    if (!state.apiKey) return;
+    if (!hasAdminAccess()) return;
     var name = btn.getAttribute("data-account-remark");
     if (!name) return;
     var current = btn.getAttribute("data-remark-value") || "";
@@ -1685,7 +1693,7 @@
 
   function checkinAllAccounts() {
     var button = $("checkinAllBtn"), output = $("checkinAllStatus");
-    if (!state.apiKey || !button || button.disabled) return Promise.resolve();
+    if (!hasAdminAccess() || !button || button.disabled) return Promise.resolve();
     var label = button.textContent;
     button.disabled = true;
     button.textContent = "签到中…";
@@ -1806,7 +1814,7 @@
 
   function togglePolicy(event) {
     var button = event.target.closest("button.policy-switch");
-    if (!button || state.togglePending || !state.apiKey) return;
+    if (!button || state.togglePending || !hasAdminAccess()) return;
     var kind = button.getAttribute("data-kind");
     var target = button.getAttribute("data-target");
     var enabled = button.getAttribute("aria-checked") !== "true";
@@ -2320,15 +2328,24 @@
         "配置已保存，但监听端口尚未热切换，请检查服务器日志。" :
         "配置已保存，全部配置项已热生效，监听端口已同步。") +
         (data.settings && data.settings.apiPortOverridden ? " API 端口受 -port 启动参数覆盖。" : "");
+      var authDisabled = data.adminAuthDisabled === true ||
+        !!(data.settings && data.settings.adminAuthDisabled === true);
+      var resumedPassword = state.authDisabled;
       resetConfigEditor();
       $("configResult").textContent = message;
-      if (data.adminKeyChanged) {
+      if (authDisabled) {
+        enterOpenAccess();
+        showAlert(message + " 网页控制台已关闭管理密码验证，可直接访问。", true);
+      } else if (data.adminKeyChanged) {
         state.apiKey = "";
+        state.authDisabled = false;
+        setAdminAuthControls(false);
         sessionStorage.removeItem(KEY_STORAGE);
         $("apiKey").value = "";
         lockDashboard();
-        showAlert(message + (data.adminKeyCleared ? " 管理 Key 已清空，请在服务器本机重新设置。" : " 管理 Key 已修改，请使用新 Key 重新登录。"), true);
-        setConn("需要重新设置管理 Key 或登录", "");
+        showAlert(message + (resumedPassword ? " 网页控制台已重新启用管理 Key 验证，请使用管理 Key 登录。" :
+          data.adminKeyCleared ? " 管理 Key 已清空，请在服务器本机重新设置。" : " 管理 Key 已修改，请使用新 Key 重新登录。"), true);
+        setConn(resumedPassword ? "等待管理登录" : "需要重新设置管理 Key 或登录", "");
       } else {
         state.settingsLoadVersion++;
         state.logSettingsVersion++;
@@ -2417,7 +2434,7 @@
 
   // ---- 路由与轮询 --------------------------------------------------------
   function refreshActive() {
-    if (!state.apiKey || state.refreshPending || state.togglePending) return Promise.resolve();
+    if (!hasAdminAccess() || state.refreshPending || state.togglePending) return Promise.resolve();
     if (state.activeTab === "tasks" && Date.now() - state.tasksLastPoll < 15000) return Promise.resolve();
     if (state.activeTab === "tasks") state.tasksLastPoll = Date.now();
     state.refreshPending = true;
@@ -2541,6 +2558,26 @@
   }
 
   // 管理 Key 仅保存在当前标签页会话，验证成功后才保存。
+  function setAdminAuthControls(disabled) {
+    ["adminKeyField", "saveKey", "logout"].forEach(function (id) {
+      $(id).classList.toggle("hidden", disabled);
+    });
+  }
+
+  function enterOpenAccess() {
+    state.authDisabled = true;
+    state.apiKey = "";
+    sessionStorage.removeItem(KEY_STORAGE);
+    $("apiKey").value = "";
+    $("setupPanel").classList.add("hidden");
+    setAdminAuthControls(true);
+    reportRestoredListFilters();
+    $("tabs").classList.remove("hidden");
+    $("dashboard").classList.remove("hidden");
+    setConn("免密访问 · " + nowText(), "ok");
+    refreshActive();
+  }
+
   function saveKey() {
     if (state.configMode !== "preview" && !exitConfigEdit()) return Promise.resolve();
     var key = $("apiKey").value.trim();
@@ -2549,6 +2586,8 @@
     setConn("校验中…", "");
     return api("/admin/api/settings").then(function (data) {
       sessionStorage.setItem(KEY_STORAGE, key);
+      state.authDisabled = false;
+      setAdminAuthControls(false);
       reportRestoredListFilters();
       renderSettings(data);
       $("tabs").classList.remove("hidden");
@@ -2578,7 +2617,11 @@
 
   function discoverSetup() {
     return api("/admin/api/setup").then(function (data) {
-      if (data.setupRequired) {
+      if (data.adminAuthDisabled) {
+        enterOpenAccess();
+      } else if (data.setupRequired) {
+        state.authDisabled = false;
+        setAdminAuthControls(false);
         state.apiKey = "";
         sessionStorage.removeItem(KEY_STORAGE);
         lockDashboard();
@@ -2591,8 +2634,12 @@
             "③ 直接在服务器上编辑 config.json，把 gateway.adminKey 设为随机字符串，保存后约 1 秒生效。");
         }
       } else if (state.apiKey) {
+        state.authDisabled = false;
+        setAdminAuthControls(false);
         saveKey();
       } else {
+        state.authDisabled = false;
+        setAdminAuthControls(false);
         lockDashboard();
         setConn("等待管理登录", "");
         showAlert("请输入 config.json 中的 gateway.adminKey。");

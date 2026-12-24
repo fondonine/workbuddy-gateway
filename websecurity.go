@@ -68,6 +68,10 @@ func adminAuthMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if currentAdminAuthDisabled() {
+			next.ServeHTTP(w, r)
+			return
+		}
 		key := currentAdminKey()
 		header := r.Header.Get("Authorization")
 		token := ""
@@ -119,11 +123,18 @@ func decodeAdminJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit
 func handleWebUISetup(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		authDisabled := currentAdminAuthDisabled()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"setupRequired": currentAdminKey() == "", "localSetupOnly": true,
-			"canInitialize": localAdminSetupRequest(r),
+			"setupRequired": !authDisabled && currentAdminKey() == "", "localSetupOnly": true,
+			"canInitialize":     !authDisabled && localAdminSetupRequest(r),
+			"adminAuthDisabled": authDisabled,
 		})
 	case http.MethodPost:
+		if currentAdminAuthDisabled() {
+			log.Printf("[管理初始化] traceId=%s 结果=拒绝 原因=网页控制台已关闭管理密码验证 状态码=409", debugTraceID(r))
+			writeJSONError(w, http.StatusConflict, "网页控制台已关闭管理密码验证，无需初始化管理 Key")
+			return
+		}
 		if !localAdminSetupRequest(r) {
 			log.Printf("[管理初始化] traceId=%s 结果=拒绝 原因=非本机直接访问 状态码=403 业务影响=未生成或写入管理Key", debugTraceID(r))
 			writeJSONError(w, http.StatusForbidden,
