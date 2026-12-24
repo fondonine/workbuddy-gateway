@@ -21,15 +21,20 @@ func TestEnsureRuntimeConfigFileCreatesCompleteDefault(t *testing.T) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Identity.Enabled == nil || !*c.Identity.Enabled || c.Identity.Target != "WorkBuddy" {
+	if c.Identity.Enabled == nil || !*c.Identity.Enabled || c.Identity.Target != "Assistant" {
 		t.Fatalf("default identity=%#v", c.Identity)
 	}
 	if c.Identity.ResponseRestore == nil || *c.Identity.ResponseRestore {
 		t.Fatalf("new config must explicitly disable experimental response restore: %#v", c.Identity.ResponseRestore)
 	}
 	for _, term := range []string{"Claude Code", "Claude", "DeepSeek Harness", "Codex", "ZCode", "Grok Build", "Grok", "Grok released by xAI"} {
-		if c.Identity.Replacements[term] != "WorkBuddy" {
+		if c.Identity.Replacements[term] != term {
 			t.Fatalf("default replacement %q=%q", term, c.Identity.Replacements[term])
+		}
+	}
+	for _, term := range []string{"WorkBuddy", "CodeBuddy"} {
+		if c.Identity.Replacements[term] != "Assistant" {
+			t.Fatalf("default neutralization %q=%q", term, c.Identity.Replacements[term])
 		}
 	}
 	if c.Identity.Replacements["workspace root"] != "workspace base" {
@@ -126,7 +131,7 @@ func TestEnsureRuntimeConfigFileMigratesOldConfigWithoutIdentity(t *testing.T) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Identity.Target != "WorkBuddy" || c.Gateway.APIPort != 18317 || c.SystemPrompt.Force != "keep" {
+	if c.Identity.Target != "Assistant" || c.Gateway.APIPort != 18317 || c.SystemPrompt.Force != "keep" {
 		t.Fatalf("old config was not preserved: %#v", c)
 	}
 }
@@ -155,7 +160,7 @@ func TestEnsureRuntimeConfigFilePreservesExistingIdentityAndAddsDefaultReplaceme
 		t.Fatalf("missing default paths replacement: %#v", c.Identity.Replacements)
 	}
 	for _, term := range []string{"Grok Build", "Grok", "Grok released by xAI"} {
-		if c.Identity.Replacements[term] != "Assistant" {
+		if c.Identity.Replacements[term] != term {
 			t.Fatalf("missing default replacement %q: %#v", term, c.Identity.Replacements)
 		}
 	}
@@ -202,7 +207,7 @@ func TestEnsureRuntimeConfigFileAddsMissingDefaultWithoutEnablingDisabledIdentit
 	}
 	if c.Identity.Replacements["workspace root"] != "custom base" ||
 		c.Identity.Replacements["are paths the user"] != "are paths that the user" ||
-		c.Identity.Replacements["Grok released by xAI"] != "WorkBuddy" {
+		c.Identity.Replacements["Grok released by xAI"] != "Grok released by xAI" {
 		t.Fatalf("migration did not preserve/add expected replacements: %#v", c.Identity.Replacements)
 	}
 }
@@ -221,7 +226,7 @@ func TestEnsureRuntimeConfigFileAddsCompleteDefaultsWhenIdentityReplacementsMiss
 	if err := json.Unmarshal(raw, &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Identity.Replacements["Codex"] != "Assistant" ||
+	if c.Identity.Replacements["Codex"] != "Codex" ||
 		c.Identity.Replacements["workspace root"] != "workspace base" ||
 		c.Identity.Replacements["are paths the user"] != "are paths that the user" {
 		t.Fatalf("default identity replacements incomplete: %#v", c.Identity.Replacements)
@@ -243,8 +248,8 @@ func TestIdentityConfigSupportsArbitraryReplacementKeys(t *testing.T) {
 func TestIdentityConfigHotReloadsFromDisk(t *testing.T) {
 	isolatedGatewayConfig(t)
 	t.Cleanup(func() { setIdentityConfig(runtimeIdentityConfig{}) })
-	write := func(target string) {
-		data := []byte(`{"gateway":{"apiPort":18317,"webPort":18316},"identity":{"enabled":true,"target":"` + target + `"}}`)
+	write := func(replacement string) {
+		data := []byte(`{"gateway":{"apiPort":18317,"webPort":18316},"identity":{"enabled":true,"target":"Assistant","replacements":{"Codex":"` + replacement + `"}}}`)
 		if err := os.WriteFile(runtimeConfigFile, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -269,8 +274,12 @@ func TestIdentityConfigEmptyValuesUseDefaultWithoutError(t *testing.T) {
 	t.Cleanup(func() { setIdentityConfig(runtimeIdentityConfig{}) })
 	setIdentityConfig(runtimeIdentityConfig{Target: "", Replacements: map[string]string{}})
 	got, changed := normalizeAssistantIdentityText("You are Codex")
-	if !changed || got != "You are WorkBuddy" {
+	if changed || got != "You are Codex" {
 		t.Fatalf("empty identity config got=%q changed=%t", got, changed)
+	}
+	got, changed = normalizeAssistantIdentityText("You are WorkBuddy")
+	if !changed || got != "You are Assistant" {
+		t.Fatalf("default neutralization got=%q changed=%t", got, changed)
 	}
 	got, changed = normalizeAssistantIdentityText("workspace root")
 	if !changed || got != "workspace base" {

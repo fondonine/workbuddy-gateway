@@ -22,7 +22,7 @@ func TestIdentityIsOnlyConfigurableReplacementInOutboundRequests(t *testing.T) {
 	for _, tc := range []struct {
 		name, config, want string
 	}{
-		{"defaults", `{}`, "WorkBuddy; workspace base; are paths that the user; legacy phrase; WorkBuddy; WorkBuddy"},
+		{"defaults", `{}`, "Codex; workspace base; are paths that the user; legacy phrase; Grok Build; Grok released by xAI"},
 		{"disabled", `{"identity":{"enabled":false}}`, original},
 		{
 			"custom", `{"identity":{"replacements":{"workspace root":"custom base","legacy phrase":"identity result"}}}`,
@@ -35,7 +35,7 @@ func TestIdentityIsOnlyConfigurableReplacementInOutboundRequests(t *testing.T) {
 		},
 		{
 			"retired_enabled_does_not_add_rules", `{"promptCompatibility":{"enabled":true,"replacements":{"legacy phrase":"legacy result"}}}`,
-			"WorkBuddy; workspace base; are paths that the user; legacy phrase; WorkBuddy; WorkBuddy",
+			"Codex; workspace base; are paths that the user; legacy phrase; Grok Build; Grok released by xAI",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,7 +164,7 @@ func TestNewAndUpgradedConfigsDoNotAddRetiredCompatibility(t *testing.T) {
 			identity := doc["identity"].(map[string]any)
 			replacements := identity["replacements"].(map[string]any)
 			for _, term := range []string{"Grok Build", "Grok", "Grok released by xAI"} {
-				if replacements[term] != identity["target"] {
+				if replacements[term] != term {
 					t.Fatalf("identity rule %q=%v target=%v", term, replacements[term], identity["target"])
 				}
 			}
@@ -240,10 +240,11 @@ func TestGrokBuildConfiguredDefaultWildcard(t *testing.T) {
 	for _, tc := range []struct {
 		name, config, input, want string
 	}{
-		{"exact_grok_identity", `{}`, "You are Grok released by xAI. Keep rules.", "You are WorkBuddy. Keep rules."},
-		{"default_wildcard_label", `{}`, original, "You are WorkBuddy. Keep the task instructions."},
-		{"default_wildcard_version", `{}`, "You are GPT-5.2 released by xAI. Keep tools.", "You are WorkBuddy. Keep tools."},
-		{"default_wildcard_custom_target", `{"identity":{"target":"Assistant"}}`, original, "You are Assistant. Keep the task instructions."},
+		{"exact_grok_identity", `{}`, "You are Grok released by xAI. Keep rules.", "You are Grok released by xAI. Keep rules."},
+		{"default_wildcard_label", `{}`, original, original},
+		{"default_wildcard_version", `{}`, "You are GPT-5.2 released by xAI. Keep tools.", "You are GPT-5.2 released by xAI. Keep tools."},
+		{"default_target_assistant_noop", `{"identity":{"target":"Assistant"}}`, original, original},
+		{"explicit_wildcard_custom_target", `{"identity":{"replacements":{"You are(.*)released by xAI":"You are Local"}}}`, original, "You are Local. Keep the task instructions."},
 		{"disabled", `{"identity":{"enabled":false}}`, original, original},
 		{"custom_rules_only", `{"identity":{"replacements":{"keep":"retain"}}}`, original, original},
 		{"custom_exact_grok_rule", `{"identity":{"replacements":{"Grok released by xAI":"Local Assistant"}}}`, "You are Grok released by xAI. Keep rules.", "You are Local Assistant. Keep rules."},
@@ -251,9 +252,9 @@ func TestGrokBuildConfiguredDefaultWildcard(t *testing.T) {
 		{"wildcard_noop", `{"identity":{"replacements":{"You are(.*)released by xAI":"You are(.*)released by xAI"}}}`, original, original},
 		{"exact_label_override", `{"identity":{"replacements":{"Grok released by xAI":"WorkBuddy","Gemini 2.5 Pro released by xAI":"Local Assistant"}}}`, original, "You are Local Assistant. Keep the task instructions."},
 		{"body_mention", `{}`, "Example: " + original, "Example: " + original},
-		{"literal_suffix_first_occurrence", `{}`, "You are helpful. A tool was released by xAI.", "You are WorkBuddy."},
+		{"literal_suffix_first_occurrence", `{}`, "You are helpful. A tool was released by xAI.", "You are helpful. A tool was released by xAI."},
 		{"later_line", `{}`, "You are helpful.\nGemini released by xAI.", "You are helpful.\nGemini released by xAI."},
-		{"unmatched_tail_preserved", `{}`, "You are using tools released by xAI.example.", "You are WorkBuddy.example."},
+		{"unmatched_tail_preserved", `{}`, "You are using tools released by xAI.example.", "You are using tools released by xAI.example."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, err := parseRuntimeConfig([]byte(tc.config))
@@ -303,7 +304,7 @@ func TestGrokBuildThroughHTTP(t *testing.T) {
 		name, input, want string
 		identity          runtimeIdentityConfig
 	}{
-		{name: "literal", input: "You are Grok released by xAI. Keep tools.", want: "You are WorkBuddy. Keep tools."},
+		{name: "literal", input: "You are Grok released by xAI. Keep tools.", want: "You are Grok released by xAI. Keep tools."},
 		{name: "explicit_wildcard", input: "You are Gemini 2.5 Pro released by xAI. Keep tools.", want: "You are WorkBuddy. Keep tools.", identity: runtimeIdentityConfig{Replacements: map[string]string{"You are(.*)released by xAI": "You are WorkBuddy"}}},
 		{name: "wildcard_disabled", input: "You are Grok released by xAI. Keep tools.", want: "You are Grok released by xAI. Keep tools.", identity: runtimeIdentityConfig{Enabled: &disabled, Replacements: map[string]string{"You are(.*)released by xAI": "You are WorkBuddy"}}},
 		{name: "wildcard_not_at_start", input: "Example: You are Gemini released by xAI. Keep tools.", want: "Example: You are Gemini released by xAI. Keep tools.", identity: runtimeIdentityConfig{Replacements: map[string]string{"You are(.*)released by xAI": "You are WorkBuddy"}}},

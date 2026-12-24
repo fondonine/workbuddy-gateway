@@ -250,7 +250,7 @@ func ensureIdentityDefaultReplacements(doc map[string]json.RawMessage) (bool, er
 		identity["responseRestore"] = json.RawMessage("false")
 		changed = true
 	}
-	target := "WorkBuddy"
+	target := "Assistant"
 	for key, raw := range identity {
 		if strings.EqualFold(key, "target") {
 			var configured string

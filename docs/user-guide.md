@@ -243,37 +243,40 @@ workbuddy-gateway serve -webui -allow-price-probes
 {
   "identity": {
     "enabled": true,
-    "target": "WorkBuddy",
+    "target": "Assistant",
     "responseRestore": false,
     "replacements": {
-      "Claude Code": "WorkBuddy",
-      "Claude": "WorkBuddy",
-      "DeepSeek Harness": "WorkBuddy",
-      "Codex": "WorkBuddy",
-      "ZCode": "WorkBuddy",
-      "Grok Build": "WorkBuddy",
-      "Grok": "WorkBuddy",
-      "Grok released by xAI": "WorkBuddy",
+      "Claude Code": "Claude Code",
+      "Claude": "Claude",
+      "DeepSeek Harness": "DeepSeek Harness",
+      "Codex": "Codex",
+      "ZCode": "ZCode",
+      "Grok Build": "Grok Build",
+      "Grok": "Grok",
+      "Grok released by xAI": "Grok released by xAI",
       "workspace root": "workspace base",
       "are paths the user": "are paths that the user",
-      "You are an AI agent powered by DeepSeek Harness": "You are WorkBuddy",
+      "You are an AI agent powered by DeepSeek Harness": "You are an AI agent powered by DeepSeek Harness",
       "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI.": "You are interacting with the user through a Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI.",
-      "You are Claude Code, Anthropic's official CLI for Claude.": "You are Claude Code, Anthropic's official CLI tool for Claude.",
+      "You are Claude Code, Anthropic's official CLI for Claude.": "You are Claude Code, an AI coding assistant.",
+      "Anthropic's official CLI for Claude": "an AI coding assistant",
       "Main branch (you will usually use this for PRs)": "Default branch (you will usually use this for PRs)",
-      "You are(.*)released by xAI": "You are WorkBuddy"
+      "You are(.*)released by xAI": "You are(.*)released by xAI",
+      "WorkBuddy": "Assistant",
+      "CodeBuddy": "Assistant"
     }
   }
 }
 ```
 
-- 省略 `identity` 时默认把已知 Harness 名称替换成 `WorkBuddy`，并补齐 `workspace root → workspace base`、`are paths the user → are paths that the user` 两条等义兼容替换。
-- Grok Build 和其他模型标签均按 `identity.replacements` 中的配置处理；默认首位通配处理 `You are … released by xAI`，不由独立客户端识别代码猜测身份。模型选择及请求 `model` 保持原样。
+- 省略 `identity` 时使用本版 18 条中立默认规则：已知 Harness 名称映射回自身，`WorkBuddy`/`CodeBuddy` → `Assistant`，并补齐 `workspace root → workspace base`、`are paths the user → are paths that the user` 两条等义兼容替换；Claude CLI 官方句改写为 `You are Claude Code, an AI coding assistant.`（避免上游 400）。
+- Grok Build 和其他模型标签均按 `identity.replacements` 中的配置处理；默认首位通配 `You are(.*)released by xAI` 映射回自身（原文不变），不由独立客户端识别代码猜测身份。模型选择及请求 `model` 保持原样。
 - 如需不同的改写结果，可修改完整词条或下述受限首位通配规则。启动时补充缺失默认词条，热加载使用配置中的映射。真实上游接受情况尚未验证。
-- `target` 可选 `Assistant` 或 `WorkBuddy`；想更接近官方文案可用 `WorkBuddy`。
+- `target` 默认 `Assistant`；默认规则中只有 `WorkBuddy`/`CodeBuddy` 两条按 `target` 改写，客户端品牌默认映射回自身。
 - `enabled:false` 关闭替换。
 - 需要逐词控制时加 `replacements`，例如：
   ```json
-  {"identity":{"enabled":true,"target":"WorkBuddy","replacements":{"Codex":"WorkBuddy","DeepSeek Harness":"WorkBuddy"}}}
+  {"identity":{"enabled":true,"target":"Assistant","replacements":{"Codex":"Codex","WorkBuddy":"Assistant"}}}
   ```
 - 只处理 system/developer/assistant 文本；user、tool、reasoning 和工具参数不改。官方版不经过网关，原文不会被改写。
 
@@ -299,7 +302,7 @@ You are Codex, a coding agent.
 
 #### 配置文字替换与受限首位通配
 
-当前完整默认配置见 `config.example.json`，共 **15 条规则：14 条普通字面规则及 1 条受限首位通配**。旧 DSH 身份长句、GUI 的已知完整两句开头、Claude CLI 模板及 Main branch 模板都已成为可编辑的普通词条；匹配引擎不再识别特定客户端或写死这些句子。新用户首次启动生成全部规则；旧配置升级启动时补齐缺失项，已有自定义值、通配映射及关闭开关保留，不覆盖其他配置。
+当前完整默认配置见 `config.example.json`，共 **18 条规则：17 条普通字面规则及 1 条受限首位通配**。旧 DSH 身份长句、GUI 的已知完整两句开头、Claude CLI 模板及 Main branch 模板都已成为可编辑的普通词条；匹配引擎不再识别特定客户端或写死这些句子。新用户首次启动生成全部规则；旧配置升级启动时补齐缺失项，已有自定义值、通配映射及关闭开关保留，不覆盖其他配置。
 
 普通词条仍区分大小写、按原文全局字面匹配，包括 system/assistant 正文及其中的代码示例；旧 DSH 专用的大小写忽略、偏移零检查和 GUI 代码区域判定不再作为特殊旁路存在。若只允许开头匹配，使用下面的显式通配规则。用户消息和工具数据始终不参与。
 
@@ -307,11 +310,11 @@ You are Codex, a coding agent.
 
 ```json
 {
-  "You are(.*)released by xAI": "You are WorkBuddy"
+  "You are(.*)released by xAI": "You are(.*)released by xAI"
 }
 ```
 
-例如 `You are Gemini 2.5 Pro released by xAI. Keep tools.` 变为 `You are WorkBuddy. Keep tools.`。匹配后面的句号、换行、正文逐字保留。该规则不判断客户端来源或句子语义：本版默认启用后，任何允许角色中符合句式的文字都可能命中，包括某些正常任务说明。若要更精确地区分句号与域名后缀，可把固定后缀写成 `released by xAI.`，并相应在替换值中保留句号。
+默认映射回自身，命中后原文保持不变。需要统一改写时把值改成其他文本，例如改为 `You are Local Agent` 后，`You are Gemini 2.5 Pro released by xAI. Keep tools.` 变为 `You are Local Agent. Keep tools.`。匹配后面的句号、换行、正文逐字保留。该规则不判断客户端来源或句子语义：启用自定义映射后，任何允许角色中符合句式的文字都可能命中，包括某些正常任务说明。若要更精确地区分句号与域名后缀，可把固定后缀写成 `released by xAI.`，并相应在替换值中保留句号。
 
 安全边界：
 
@@ -502,7 +505,7 @@ workbuddy-gateway serve -keepalive-hours ""
 - 热加载范围是 `config.json` 支持的字段，不包括命令行启动参数（如 `-addr`、`-webui`、`-reload-interval`、`-models-refresh`、`-keepalive-hours`）。显式 `-port` 优先级仍高于 `gateway.apiPort`；修改 Web 端口后请使用新端口重新打开控制台。
 - 要恢复默认规则，请保存有效的 `{}` 或将对应列表设为 `[]`，而不是删除运行中的配置文件。
 - 上一版本省略 `all`、`accounts`、`models` 或 `gateway` 的配置仍可读取；`accounts: {}`、`accounts: null`、`all: {}` 和空名单均表示无全局限制。默认示例包含空的 `models.accounts.all.allowlist/blocklist`。
-- 首次启动且没有 `config.json` 时，程序会按内置示例生成完整默认配置。旧配置缺少 `identity` 段时，启动阶段补充完整默认段；已有 `identity` 缺少 `replacements` 时补完整默认映射，已有自定义映射会逐项补齐缺失的默认替换，包括 `workspace root → workspace base` 和 `are paths the user → are paths that the user`，并保留用户自定义键和值。已有 `enabled:false` 不会被改成开启。`target` 为空或 `replacements` 为空时按默认 WorkBuddy 规则运行，不会阻断启动。用户自定义的 `replacements` 键不限于内置词。
+- 首次启动且没有 `config.json` 时，程序会按内置示例生成完整默认配置。旧配置缺少 `identity` 段时，启动阶段补充完整默认段；已有 `identity` 缺少 `replacements` 时补完整默认映射，已有自定义映射会逐项补齐缺失的默认替换，包括 `workspace root → workspace base` 和 `are paths the user → are paths that the user`，并保留用户自定义键和值。已有 `enabled:false` 不会被改成开启。`target` 为空或 `replacements` 为空时按默认中立规则（`target=Assistant`）运行，不会阻断启动。用户自定义的 `replacements` 键不限于内置词。
 - 如旧配置同时填写了**两种非空模型名单**，请在升级前选择并保留一种；新版本不再接受相互冲突的模型黑白名单。运行中错误配置会保留上次生效状态，启动时则给出明确错误。
 - 旧配置中只有白名单生效时，管理页开关反映白名单；首次网页模型操作会删除 `models.allowlist`，将**当前已知模型**的启停状态转换为 `models.blocklist`。其他已知模型状态不变，之后新增的模型默认开启（黑名单语义）。模型账号规则保持独立。
 - 新版本中的 `all` 是保留键；不要把它当作真实模型 ID。**先升级二进制，再添加 `all`**；旧二进制不识别全局语义，会把它当作名为 `all` 的模型专属规则。

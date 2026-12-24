@@ -213,12 +213,12 @@ func TestIdentityWildcardConfigHotReloadAndInvalidRuleAudit(t *testing.T) {
 }
 
 func TestIdentityDefaultsAndUpgradePersistAllMigratedRules(t *testing.T) {
-	standard := defaultIdentityReplacements("WorkBuddy")
-	if len(standard) != 15 {
-		t.Fatalf("default rule count=%d want=15", len(standard))
+	standard := defaultIdentityReplacements("Assistant")
+	if len(standard) != 18 {
+		t.Fatalf("default rule count=%d want=18", len(standard))
 	}
-	if standard["You are(.*)released by xAI"] != "You are WorkBuddy" {
-		t.Fatal("requested wildcard must be persisted among default configuration rules")
+	if standard["You are(.*)released by xAI"] != "You are(.*)released by xAI" {
+		t.Fatal("neutral default wildcard must be persisted among default configuration rules")
 	}
 	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "config.example.json"))
 	if err != nil {
@@ -326,13 +326,13 @@ func TestUpgradeAutomaticallyCompletesAllNewReplacementDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		name, original, want string
 	}{
-		{"no_identity", `{"logs":{"retentionDays":3},"systemPrompt":{"force":"keep"}}`, "You are WorkBuddy. Preserve the rest."},
-		{"null_identity", `{"identity":null,"logs":{"retentionDays":3}}`, "You are WorkBuddy. Preserve the rest."},
-		{"empty_replacements", `{"identity":{"enabled":true,"target":"","replacements":{}}}`, "You are WorkBuddy. Preserve the rest."},
+		{"no_identity", `{"logs":{"retentionDays":3},"systemPrompt":{"force":"keep"}}`, sample},
+		{"null_identity", `{"identity":null,"logs":{"retentionDays":3}}`, sample},
+		{"empty_replacements", `{"identity":{"enabled":true,"target":"","replacements":{}}}`, sample},
 		{"disabled_null_replacements", `{"identity":{"enabled":false,"target":"","replacements":null}}`, sample},
-		{"prior_v142_identity", `{"identity":{"enabled":true,"target":"WorkBuddy","replacements":{"Codex":"Coder","workspace root":"custom base"}},"concurrent":{"MaxAcc":2,"MaxGlobal":7}}`, "You are WorkBuddy. Preserve the rest."},
+		{"prior_v142_identity", `{"identity":{"enabled":true,"target":"WorkBuddy","replacements":{"Codex":"Coder","workspace root":"custom base"}},"concurrent":{"MaxAcc":2,"MaxGlobal":7}}`, sample},
 		{"disabled_old_user", `{"identity":{"enabled":false,"target":"WorkBuddy","replacements":{"Codex":"Coder"}}}`, sample},
-		{"custom_target", `{"identity":{"target":"Assistant","replacements":{"Codex":"Coder"}}}`, "You are Assistant. Preserve the rest."},
+		{"custom_target", `{"identity":{"target":"Assistant","replacements":{"Codex":"Coder"}}}`, sample},
 		{"custom_wildcard_preserved", `{"identity":{"replacements":{"You are(.*)released by xAI":"You are Local"}}}`, "You are Local. Preserve the rest."},
 		{"wildcard_noop_preserved", `{"identity":{"replacements":{"You are(.*)released by xAI":"You are(.*)released by xAI"}}}`, sample},
 		{"empty_destination_preserved", `{"identity":{"replacements":{"You are(.*)released by xAI":""}}}`, ". Preserve the rest."},
@@ -360,23 +360,20 @@ func TestUpgradeAutomaticallyCompletesAllNewReplacementDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(c.Identity.Replacements) != 15 {
-				t.Fatalf("upgraded defaults=%d want=15", len(c.Identity.Replacements))
+			if len(c.Identity.Replacements) != 18 {
+				t.Fatalf("upgraded defaults=%d want=18", len(c.Identity.Replacements))
 			}
 			oldIdentity, _ := before["identity"].(map[string]any)
 			if value, exists := oldIdentity["enabled"]; exists && (c.Identity.Enabled == nil || *c.Identity.Enabled != value.(bool)) {
 				t.Fatal("existing enabled switch was overwritten")
 			}
-			target := c.Identity.Target
-			if target == "" {
-				target = "WorkBuddy"
-			}
 			expectedNew := map[string]string{
-				defaultDSHIdentityText: "You are " + target,
+				defaultDSHIdentityText: defaultDSHIdentityText,
 				testDSHGUI:             testDSHNeutralGUI(),
-				"You are Claude Code, Anthropic's official CLI for Claude.": "You are Claude Code, Anthropic's official CLI tool for Claude.",
+				"You are Claude Code, Anthropic's official CLI for Claude.": "You are Claude Code, an AI coding assistant.",
+				"Anthropic's official CLI for Claude":                       "an AI coding assistant",
 				"Main branch (you will usually use this for PRs)":           "Default branch (you will usually use this for PRs)",
-				wildcard: "You are " + target,
+				wildcard: wildcard,
 			}
 			oldRules, _ := oldIdentity["replacements"].(map[string]any)
 			for key, value := range expectedNew {
@@ -411,13 +408,13 @@ func TestDefaultWildcardIsConfigurationNotClientDetection(t *testing.T) {
 	t.Cleanup(func() { setIdentityConfig(runtimeIdentityConfig{}) })
 	const original = "You are reviewing software released by xAI. Report compatibility issues."
 	setIdentityConfig(runtimeIdentityConfig{})
-	if got, _ := normalizeAssistantIdentityText(original); got != "You are WorkBuddy. Report compatibility issues." {
-		t.Fatal("requested default pattern must apply to matching text regardless of client brand")
-	}
-	rules := defaultIdentityReplacements("WorkBuddy")
-	rules["You are(.*)released by xAI"] = "You are(.*)released by xAI"
-	setIdentityConfig(runtimeIdentityConfig{Replacements: rules})
 	if got, changed := normalizeAssistantIdentityText(original); got != original || changed {
-		t.Fatal("mapping the default wildcard to itself must preserve its actual matched text")
+		t.Fatal("neutral default wildcard must preserve the matched text")
+	}
+	setIdentityConfig(runtimeIdentityConfig{Replacements: map[string]string{
+		"You are(.*)released by xAI": "You are Local Agent",
+	}})
+	if got, _ := normalizeAssistantIdentityText(original); got != "You are Local Agent. Report compatibility issues." {
+		t.Fatal("explicitly configured wildcard must apply to matching text regardless of client brand")
 	}
 }

@@ -11,7 +11,7 @@ import (
 
 // runtimeIdentityConfig controls text replacements applied when normalizing
 // system/developer/assistant text. An absent config uses the built-in
-// WorkBuddy identity and channel-compatibility replacements.
+// neutral identity and channel-compatibility replacements.
 type runtimeIdentityConfig struct {
 	Enabled      *bool             `json:"enabled,omitempty"`
 	Target       string            `json:"target,omitempty"`
@@ -85,8 +85,8 @@ func defaultIdentityConfig() runtimeIdentityConfig {
 	enabled := true
 	responseRestore := false
 	return runtimeIdentityConfig{
-		Enabled: &enabled, Target: "WorkBuddy",
-		Replacements:    defaultIdentityReplacements("WorkBuddy"),
+		Enabled: &enabled, Target: "Assistant",
+		Replacements:    defaultIdentityReplacements("Assistant"),
 		ResponseRestore: &responseRestore,
 	}
 }
@@ -105,7 +105,7 @@ func buildIdentitySettings(c runtimeIdentityConfig) identitySettings {
 	}
 	target := strings.TrimSpace(c.Target)
 	if target == "" {
-		target = "WorkBuddy"
+		target = "Assistant"
 	}
 	configured := c.Replacements
 	if len(configured) == 0 {

@@ -72,47 +72,53 @@ func TestPrefixSanitizeLogIsMetadataOnly(t *testing.T) {
 	path, records := fullRequestTestLog(t)
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	ensureDebugRequestContext(req, "prefix-log-test", time.Now())
-	applyIdentityReplacements(map[string]any{"messages": []any{msg("system", testDSHPrefix+". Keep private sentinel.")}}, req, 7)
+	applyIdentityReplacements(map[string]any{"messages": []any{msg("system", testDSHGUI+". Keep private sentinel.")}}, req, 7)
 	all := records()
 	if len(all) != 1 || all[0]["event"] != "identity_replacements_applied" {
 		t.Fatalf("unexpected log: %#v", all)
 	}
 	raw, _ := os.ReadFile(path)
-	if strings.Contains(string(raw), "DeepSeek Harness. Keep") {
+	if strings.Contains(string(raw), "private sentinel") {
 		t.Fatal("log leaked prompt body")
 	}
 }
 
-func TestAssistantIdentityBrandReplacement(t *testing.T) {
-	cases := []struct{ input, want string }{
-		{"您是 Codex，一个在 Codex CLI 中运行的编码代理。", "您是 WorkBuddy，一个在 WorkBuddy CLI 中运行的编码代理。"},
-		{"You are an AI agent powered by DeepSeek Harness. Keep rules.", "You are WorkBuddy. Keep rules."},
-		{"You are Claude Code, Anthropic's official CLI tool for Claude.", "You are WorkBuddy, Anthropic's official CLI tool for WorkBuddy."},
-		{"You are ZCode. Keep rules.", "You are WorkBuddy. Keep rules."},
-		{"You are Grok released by xAI. Keep rules.", "You are WorkBuddy. Keep rules."},
-		{"You are a coding agent running in the Grok Build CLI, a terminal-based coding assistant.", "You are a coding agent running in the WorkBuddy CLI, a terminal-based coding assistant."},
-		{"You are a Grok Build subagent. Keep delegated task.", "You are a WorkBuddy subagent. Keep delegated task."},
+func TestAssistantIdentityNeutralDefaults(t *testing.T) {
+	setIdentityConfig(runtimeIdentityConfig{})
+	cases := []struct {
+		input, want string
+		changed     bool
+	}{
+		{"您是 Codex，一个在 Codex CLI 中运行的编码代理。", "您是 Codex，一个在 Codex CLI 中运行的编码代理。", false},
+		{"You are an AI agent powered by DeepSeek Harness. Keep rules.", "You are an AI agent powered by DeepSeek Harness. Keep rules.", false},
+		{"You are Claude Code, Anthropic's official CLI for Claude.", "You are Claude Code, an AI coding assistant.", true},
+		{"You are ZCode. Keep rules.", "You are ZCode. Keep rules.", false},
+		{"You are Grok released by xAI. Keep rules.", "You are Grok released by xAI. Keep rules.", false},
+		{"You are a coding agent running in the Grok Build CLI, a terminal-based coding assistant.", "You are a coding agent running in the Grok Build CLI, a terminal-based coding assistant.", false},
+		{"You are a Grok Build subagent. Keep delegated task.", "You are a Grok Build subagent. Keep delegated task.", false},
+		{"You are WorkBuddy. Keep rules.", "You are Assistant. Keep rules.", true},
+		{testDSHGUI, testDSHNeutralGUI(), true},
 	}
 	for _, tc := range cases {
 		got, changed := normalizeAssistantIdentityText(tc.input)
-		if !changed || got != tc.want {
-			t.Fatalf("input=%q got=%q changed=%t want=%q", tc.input, got, changed, tc.want)
+		if changed != tc.changed || got != tc.want {
+			t.Fatalf("input=%q got=%q changed=%t want=%q changed=%t", tc.input, got, changed, tc.want, tc.changed)
 		}
 	}
 }
 
 func TestAssistantIdentityDoesNotTouchUserOrToolText(t *testing.T) {
 	obj := map[string]any{"messages": []any{
-		msg("system", "You are Codex. Keep."),
-		msg("assistant", "You are Claude Code. Keep."),
+		msg("system", "You are WorkBuddy. Keep."),
+		msg("assistant", "You are CodeBuddy. Keep."),
 		msg("user", "You are Codex. User text."),
 		msg("tool", "You are DeepSeek Harness. Tool text."),
 	}}
 	r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	applyIdentityReplacements(obj, r, 1)
 	messages := obj["messages"].([]any)
-	if messages[0].(map[string]any)["content"] != "You are WorkBuddy. Keep." ||
-		messages[1].(map[string]any)["content"] != "You are WorkBuddy. Keep." {
+	if messages[0].(map[string]any)["content"] != "You are Assistant. Keep." ||
+		messages[1].(map[string]any)["content"] != "You are Assistant. Keep." {
 		t.Fatalf("assistant identity not normalized: %#v", messages[:2])
 	}
 	if messages[2].(map[string]any)["content"] != "You are Codex. User text." ||
@@ -139,9 +145,11 @@ func TestResponsesReasoningSummaryDetailedIsPreserved(t *testing.T) {
 
 func TestIdentityConfigTargetAndCustomReplacements(t *testing.T) {
 	t.Cleanup(func() { setIdentityConfig(runtimeIdentityConfig{}) })
-	setIdentityConfig(runtimeIdentityConfig{Target: "WorkBuddy"})
+	setIdentityConfig(runtimeIdentityConfig{Target: "WorkBuddy", Replacements: map[string]string{
+		"DeepSeek Harness": "WorkBuddy", "Codex": "WorkBuddy",
+	}})
 	got, changed := normalizeAssistantIdentityText("You are an AI agent powered by DeepSeek Harness. Codex")
-	if !changed || got != "You are WorkBuddy. WorkBuddy" {
+	if !changed || got != "You are an AI agent powered by WorkBuddy. WorkBuddy" {
 		t.Fatalf("target override got=%q changed=%t", got, changed)
 	}
 	disabled := false

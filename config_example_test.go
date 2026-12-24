@@ -74,8 +74,8 @@ func TestConfigExampleCoversEveryRuntimeField(t *testing.T) {
 	exampleSchema.Gateway.AdminAuthEnabled = &adminAuthEnabled
 	identityEnabled := true
 	identityResponseRestore := false
-	exampleSchema.Identity = runtimeIdentityConfig{Enabled: &identityEnabled, Target: "WorkBuddy",
-		Replacements: defaultIdentityReplacements("WorkBuddy"), ResponseRestore: &identityResponseRestore}
+	exampleSchema.Identity = runtimeIdentityConfig{Enabled: &identityEnabled, Target: "Assistant",
+		Replacements: defaultIdentityReplacements("Assistant"), ResponseRestore: &identityResponseRestore}
 	schema, err := json.Marshal(exampleSchema)
 	if err != nil {
 		t.Fatal(err)
@@ -151,9 +151,11 @@ func TestConfigExampleIncludesIdentityCompatibilityDefaults(t *testing.T) {
 	for old, want := range map[string]string{
 		"workspace root":       "workspace base",
 		"are paths the user":   "are paths that the user",
-		"Grok Build":           "WorkBuddy",
-		"Grok":                 "WorkBuddy",
-		"Grok released by xAI": "WorkBuddy",
+		"Grok Build":           "Grok Build",
+		"Grok":                 "Grok",
+		"Grok released by xAI": "Grok released by xAI",
+		"WorkBuddy":            "Assistant",
+		"CodeBuddy":            "Assistant",
 	} {
 		if c.Identity.Replacements[old] != want {
 			t.Fatalf("config.example identity replacement %q=%q want %q",

@@ -146,15 +146,19 @@ Responses 的 namespace、custom 和 web_search 工具不再被静默丢弃：
 ### 身份展示
 
 system、developer 和 assistant 历史中的展示身份替换可在 `config.json` 的 `identity`
-段配置；省略时使用本版默认目标 `WorkBuddy`。`identity:{}`、空 `target` 或空 `replacements` 也按默认值运行，不会阻断启动。
+段配置；省略时使用本版默认目标 `Assistant`（中立默认规则）。`identity:{}`、空 `target` 或空 `replacements` 也按默认值运行，不会阻断启动。
 
-想更接近官方 WorkBuddy 文案，可把目标设为 `WorkBuddy`：
+本版默认 18 条规则把客户端品牌映射回自身、`WorkBuddy`/`CodeBuddy` → `Assistant`，并把 Claude CLI 官方句改写为通用助手描述。如需让模型统一自称其他名字，显式配置映射：
 
 ```json
 {
   "identity": {
     "enabled": true,
-    "target": "WorkBuddy"
+    "target": "Local Agent",
+    "replacements": {
+      "Codex": "Local Agent",
+      "Claude Code": "Local Agent"
+    }
   }
 }
 ```
@@ -165,16 +169,10 @@ system、developer 和 assistant 历史中的展示身份替换可在 `config.js
 {
   "identity": {
     "enabled": true,
-    "target": "WorkBuddy",
+    "target": "Assistant",
     "replacements": {
-      "Claude Code": "WorkBuddy",
-      "Claude": "WorkBuddy",
-      "DeepSeek Harness": "WorkBuddy",
-      "Codex": "WorkBuddy",
-      "ZCode": "WorkBuddy",
-      "Grok Build": "WorkBuddy",
-      "Grok": "WorkBuddy",
-      "Grok released by xAI": "WorkBuddy"
+      "Codex": "Codex",
+      "WorkBuddy": "Assistant"
     }
   }
 }
@@ -185,7 +183,7 @@ user、tool、reasoning 实测值、工具参数和工具结果不参与。官�
 所以官方直连请求的原文不会被这套规则改写。
 当前实现是文本级替换，正文中的产品名和技能说明也会被替换；不是只改开头身份句。
 
-Grok Build 和其他模型标签按 `identity.replacements` 配置处理，保留请求 `model`。本版默认包含 `"You are(.*)released by xAI": "You are WorkBuddy"`，新装生成、旧配置升级启动自动补齐缺失项，已有自定义值及关闭开关保留。它仅匹配每个文本块开头，不跨行，动态部分最多 256 个 Unicode 字符，且必须有非空首尾固定文本；不判断客户端来源或句子语义，符合句式的普通任务说明也可能命中。
+Grok Build 和其他模型标签按 `identity.replacements` 配置处理，保留请求 `model`。本版默认包含映射回自身的 `"You are(.*)released by xAI": "You are(.*)released by xAI"`（命中后原文不变），新装生成、旧配置升级启动自动补齐缺失项，已有自定义值及关闭开关保留；改成其他映射值后即按自定义结果改写。它仅匹配每个文本块开头，不跨行，动态部分最多 256 个 Unicode 字符，且必须有非空首尾固定文本；不判断客户端来源或句子语义，符合句式的普通任务说明也可能命中。
 
 旧 DSH 身份句、GUI 完整开头和两条固定模板改写已全部迁入默认配置词条；关闭 `identity.enabled` 后，这些文字改写也停止。普通键统一按大小写敏感的全局字面替换执行，不再单独保护 GUI 句子所在的代码片段；user/tool、工具参数和 reasoning 内容保持不参与。省略或空映射仍使用默认规则，完整默认项以 `config.example.json` 为准。真实上游接受情况尚未验证。
 

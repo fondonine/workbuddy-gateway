@@ -12,9 +12,10 @@ import (
 	"time"
 )
 
-const testIdentityTargetPrefix = "You are WorkBuddy"
-
 const testDSHPrefix = "You are an AI agent powered by DeepSeek Harness"
+
+// Neutral default identity rules map the DSH identity sentence to itself.
+const testIdentityTargetPrefix = testDSHPrefix
 const testDSHGUI = "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI."
 
 func testDSHNeutralGUI() string {
