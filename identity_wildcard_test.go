@@ -214,8 +214,8 @@ func TestIdentityWildcardConfigHotReloadAndInvalidRuleAudit(t *testing.T) {
 
 func TestIdentityDefaultsAndUpgradePersistAllMigratedRules(t *testing.T) {
 	standard := defaultIdentityReplacements("Assistant")
-	if len(standard) != 18 {
-		t.Fatalf("default rule count=%d want=18", len(standard))
+	if len(standard) != 19 {
+		t.Fatalf("default rule count=%d want=19", len(standard))
 	}
 	if standard["You are(.*)released by xAI"] != "You are(.*)released by xAI" {
 		t.Fatal("neutral default wildcard must be persisted among default configuration rules")
@@ -360,8 +360,8 @@ func TestUpgradeAutomaticallyCompletesAllNewReplacementDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(c.Identity.Replacements) != 18 {
-				t.Fatalf("upgraded defaults=%d want=18", len(c.Identity.Replacements))
+			if len(c.Identity.Replacements) != 19 {
+				t.Fatalf("upgraded defaults=%d want=19", len(c.Identity.Replacements))
 			}
 			oldIdentity, _ := before["identity"].(map[string]any)
 			if value, exists := oldIdentity["enabled"]; exists && (c.Identity.Enabled == nil || *c.Identity.Enabled != value.(bool)) {

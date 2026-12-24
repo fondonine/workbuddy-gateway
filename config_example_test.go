@@ -156,6 +156,7 @@ func TestConfigExampleIncludesIdentityCompatibilityDefaults(t *testing.T) {
 		"Grok released by xAI": "Grok released by xAI",
 		"WorkBuddy":            "Assistant",
 		"CodeBuddy":            "Assistant",
+		"You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful.": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. Be precise, safe, and helpful.",
 	} {
 		if c.Identity.Replacements[old] != want {
 			t.Fatalf("config.example identity replacement %q=%q want %q",

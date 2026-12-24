@@ -148,7 +148,7 @@ Responses 的 namespace、custom 和 web_search 工具不再被静默丢弃：
 system、developer 和 assistant 历史中的展示身份替换可在 `config.json` 的 `identity`
 段配置；省略时使用本版默认目标 `Assistant`（中立默认规则）。`identity:{}`、空 `target` 或空 `replacements` 也按默认值运行，不会阻断启动。
 
-本版默认 18 条规则把客户端品牌映射回自身、`WorkBuddy`/`CodeBuddy` → `Assistant`，并把 Claude CLI 官方句改写为通用助手描述。如需让模型统一自称其他名字，显式配置映射：
+本版默认 19 条规则把客户端品牌映射回自身、`WorkBuddy`/`CodeBuddy` → `Assistant`，并把 Claude CLI 官方句与 Codex CLI 首句签名改写为避免上游 11128 的同类句式。如需让模型统一自称其他名字，显式配置映射：
 
 ```json
 {

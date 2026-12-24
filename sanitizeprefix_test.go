@@ -98,6 +98,8 @@ func TestAssistantIdentityNeutralDefaults(t *testing.T) {
 		{"You are a Grok Build subagent. Keep delegated task.", "You are a Grok Build subagent. Keep delegated task.", false},
 		{"You are WorkBuddy. Keep rules.", "You are Assistant. Keep rules.", true},
 		{testDSHGUI, testDSHNeutralGUI(), true},
+		{"You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful.",
+			"You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. Be precise, safe, and helpful.", true},
 	}
 	for _, tc := range cases {
 		got, changed := normalizeAssistantIdentityText(tc.input)

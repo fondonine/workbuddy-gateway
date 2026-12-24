@@ -30,6 +30,7 @@
       "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI.": "You are interacting with the user through a Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI.",
       "You are Claude Code, Anthropic's official CLI for Claude.": "You are Claude Code, an AI coding assistant.",
       "Anthropic's official CLI for Claude": "an AI coding assistant",
+      "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful.": "You are a coding agent running in the Codex CLI, a terminal-based coding assistant. Codex CLI is an open source project led by OpenAI. Be precise, safe, and helpful.",
       "Main branch (you will usually use this for PRs)": "Default branch (you will usually use this for PRs)",
       "You are(.*)released by xAI": "You are(.*)released by xAI",
       "WorkBuddy": "Assistant",

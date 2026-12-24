@@ -269,7 +269,7 @@ workbuddy-gateway serve -webui -allow-price-probes
 }
 ```
 
-- 省略 `identity` 时使用本版 18 条中立默认规则：已知 Harness 名称映射回自身，`WorkBuddy`/`CodeBuddy` → `Assistant`，并补齐 `workspace root → workspace base`、`are paths the user → are paths that the user` 两条等义兼容替换；Claude CLI 官方句改写为 `You are Claude Code, an AI coding assistant.`（避免上游 400）。
+- 省略 `identity` 时使用本版 19 条中立默认规则：已知 Harness 名称映射回自身，`WorkBuddy`/`CodeBuddy` → `Assistant`，并补齐 `workspace root → workspace base`、`are paths the user → are paths that the user` 两条等义兼容替换；Claude CLI 官方句改写为 `You are Claude Code, an AI coding assistant.`，Codex CLI 首句签名改为 `… Be precise, safe, and helpful.`（避免上游 11128）。
 - Grok Build 和其他模型标签均按 `identity.replacements` 中的配置处理；默认首位通配 `You are(.*)released by xAI` 映射回自身（原文不变），不由独立客户端识别代码猜测身份。模型选择及请求 `model` 保持原样。
 - 如需不同的改写结果，可修改完整词条或下述受限首位通配规则。启动时补充缺失默认词条，热加载使用配置中的映射。真实上游接受情况尚未验证。
 - `target` 默认 `Assistant`；默认规则中只有 `WorkBuddy`/`CodeBuddy` 两条按 `target` 改写，客户端品牌默认映射回自身。
@@ -302,7 +302,7 @@ You are Codex, a coding agent.
 
 #### 配置文字替换与受限首位通配
 
-当前完整默认配置见 `config.example.json`，共 **18 条规则：17 条普通字面规则及 1 条受限首位通配**。旧 DSH 身份长句、GUI 的已知完整两句开头、Claude CLI 模板及 Main branch 模板都已成为可编辑的普通词条；匹配引擎不再识别特定客户端或写死这些句子。新用户首次启动生成全部规则；旧配置升级启动时补齐缺失项，已有自定义值、通配映射及关闭开关保留，不覆盖其他配置。
+当前完整默认配置见 `config.example.json`，共 **19 条规则：18 条普通字面规则及 1 条受限首位通配**。旧 DSH 身份长句、GUI 的已知完整两句开头、Claude CLI 与 Codex CLI 的首句签名及 Main branch 模板都已成为可编辑的普通词条；匹配引擎不再识别特定客户端或写死这些句子。新用户首次启动生成全部规则；旧配置升级启动时补齐缺失项，已有自定义值、通配映射及关闭开关保留，不覆盖其他配置。
 
 普通词条仍区分大小写、按原文全局字面匹配，包括 system/assistant 正文及其中的代码示例；旧 DSH 专用的大小写忽略、偏移零检查和 GUI 代码区域判定不再作为特殊旁路存在。若只允许开头匹配，使用下面的显式通配规则。用户消息和工具数据始终不参与。
 
