@@ -78,6 +78,7 @@ function fixture(fetchImpl = async () => response(200, {}), cookies = new Map(),
     , renderStats, loadStats, changeStatsFilter, loadLogs, statsLineChart, statsComboChart, statsDuration, statsNumber, statsCredit
     , openAddAccount, startAddAccount, pollAddAccount, closeAddAccount, accountRowActions
     , initStatsFilter, writeStatsFilterCookie, readStatsFilterCookie, bindStatsChartHover
+    , applySingleDay, clearSingleDay, syncSingleDayStatus, changeDailyFilter, loadDaily
   };})();`);
   vm.createContext(context);
   vm.runInContext(source, context);
@@ -1947,6 +1948,65 @@ test("统计筛选记进 Cookie：粒度/范围/日期可恢复，失效账号�
   assert.equal(JSON.parse(decodeURIComponent(stale.cookies.get("gateway_stats_filter"))).account, "");
 
   audit("统计筛选 Cookie 通过", {restored: true, dates_opt_in: true, stale_account_fallback: true});
+});
+
+test("单日数据控件：用量与性能、模型排名、每日用量均可选单日并恢复区间", async () => {
+  const html = fs.readFileSync(path.join(projectRoot, "web", "index.html"), "utf8");
+  for (const id of ["statsSingleDay", "dailySingleDay"]) {
+    assert(html.includes('id="' + id + '" type="date"'), "必须提供 " + id + " 日期控件");
+  }
+  const calls = [];
+  const f = fixture(async (url) => {
+    calls.push(url);
+    if (url.indexOf("/admin/api/stats?") === 0) {
+      const start = (url.match(/[?&]start=(\d{4}-\d{2}-\d{2})/) || [])[1];
+      const end = (url.match(/[?&]end=(\d{4}-\d{2}-\d{2})/) || [])[1];
+      return response(200, statsPayload({start: start || "2026-09-15", end: end || "2026-10-14"}));
+    }
+    return response(200, {});
+  });
+  f.review.state.apiKey = "synthetic-admin";
+  f.review.state.statsPeriod = "day";
+  f.element("statsPeriod").value = "week";
+
+  f.review.applySingleDay("stats", "2026-10-05", "usageSingleDayStatus");
+  assert.equal(f.element("statsStart").value, "2026-10-05");
+  assert.equal(f.element("statsEnd").value, "2026-10-05");
+  await f.review.changeStatsFilter(false);
+  assert(calls.some(u => u.includes("period=day") && u.includes("start=2026-10-05") && u.includes("end=2026-10-05")),
+    "单日查询必须按日粒度且起止同日");
+  assert.equal(f.element("statsRange").textContent.indexOf("2026-10-05 → 2026-10-05"), 0,
+    "模型用量排名范围必须显示所选单日");
+  const saved = JSON.parse(decodeURIComponent(f.cookies.get("gateway_stats_filter")));
+  assert.equal(saved.start, "2026-10-05", "单日选择的日期必须写入 Cookie");
+  assert.equal(saved.end, "2026-10-05");
+  const restored = fixture(async () => response(200, statsPayload()), new Map(f.cookies));
+  restored.review.initStatsFilter();
+  assert.equal(restored.element("statsSingleDay").value, "2026-10-05");
+  assert.equal(restored.element("statsStart").value, "2026-10-05");
+  assert.equal(restored.element("statsEnd").value, "2026-10-05");
+  assert.equal(restored.element("statsPeriod").value, "week", "单日查询不能改写粒度偏好");
+
+  f.review.syncSingleDayStatus("statsSingleDay", "usageSingleDayStatus", "2026-10-05", "2026-01-01", "2026-10-14");
+  assert.match(f.element("usageSingleDayStatus").textContent, /超出当前统计保留范围/);
+  f.review.clearSingleDay("stats", "usageSingleDayStatus");
+  assert.equal(f.element("statsSingleDay").value, "");
+  assert.equal(f.element("statsStart").value, "");
+  assert.equal(f.element("statsEnd").value, "");
+  assert.equal(JSON.parse(decodeURIComponent(f.cookies.get("gateway_stats_filter"))).start, "");
+  assert.equal(JSON.parse(decodeURIComponent(f.cookies.get("gateway_stats_filter"))).end, "");
+
+  f.review.applySingleDay("daily", "2026-10-06", "dailySingleDayStatus");
+  await f.review.changeDailyFilter(false);
+  assert(calls.some(u => u.includes("period=day") && u.includes("start=2026-10-06") && u.includes("end=2026-10-06")),
+    "每日用量单日查询必须起止同日");
+  assert.equal(f.element("dailyRange").textContent.indexOf("2026-10-06 → 2026-10-06"), 0,
+    "每日用量范围必须显示所选单日");
+  f.review.clearSingleDay("daily", "dailySingleDayStatus");
+  assert.equal(f.element("dailySingleDay").value, "");
+  assert.equal(f.element("dailyStart").value, "");
+  assert.equal(f.element("dailyEnd").value, "");
+  audit("单日数据控件通过", {usage: true, model_rank: true, daily: true, cookie_restored: true});
 });
 
 test("告警条目排成一行且不再有日志跳转；统计范围可按站点筛选；版本号可点", async () => {

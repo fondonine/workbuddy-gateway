@@ -75,10 +75,12 @@
       <div class="stats-controls">
         <label>统计粒度<select id="statsPeriod"><option value="hour">小时</option><option value="day" selected>日</option><option value="week">周</option><option value="month">月</option></select></label>
         <label class="stats-account">统计范围<select id="statsAccount"><option value="">全局 · 全部账号</option></select></label>
+        <label>单日数据<input id="statsSingleDay" type="date" title="选择某一天后，开始与结束日期自动设为该日；清空恢复区间查询"></label>
         <label>开始日期<input id="statsStart" type="date"></label>
         <label>结束日期<input id="statsEnd" type="date"></label>
         <button id="statsApply" type="button">查询</button>
       </div>
+      <p id="usageSingleDayStatus" class="hint" role="status"></p>
       <p id="statsFilterStatus" class="hint hidden" role="status"></p>
       <p id="statsInfo" class="hint" role="status" aria-live="polite"></p>
       <div id="usageSummary" class="usage-cards"></div>
@@ -112,10 +114,12 @@
       <div class="card-title">每日账号模型用量 <span id="dailyRange" class="hint"></span></div>
       <div class="stats-controls">
         <label class="stats-account">账号范围<select id="dailyScope"><option value="">全局 · 全部账号</option></select></label>
+        <label>单日数据<input id="dailySingleDay" type="date" title="选择某一天后，开始与结束日期自动设为该日；清空恢复区间查询"></label>
         <label>开始日期<input id="dailyStart" type="date"></label>
         <label>结束日期<input id="dailyEnd" type="date"></label>
         <button id="dailyApply" type="button">查询</button>
       </div>
+      <p id="dailySingleDayStatus" class="hint" role="status"></p>
       <p id="dailyInfo" class="hint" role="status" aria-live="polite">等待统计</p>
       <p class="hint">按北京时间自然日聚合；同一凭据文件重新登录前后的记录合并展示。每个「日期 + 账号」组末尾有跨模型小计。</p>
       <div class="daily-chart-toolbar">

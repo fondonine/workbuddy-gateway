@@ -55,6 +55,7 @@
     addAccountDeadline: 0,
     statsAccount: "",
     statsDatesTouched: false,
+    statsSingleDay: "",
     dailyPending: false,
     dailyVersion: 0,
     dailyLastPoll: 0,
@@ -62,6 +63,7 @@
     dailyRenderKey: "",
     dailyScope: "",
     dailyDatesTouched: false,
+    dailySingleDay: "",
     dailyMetric: "tokens",
     dailyDimension: "account"
   };
@@ -249,6 +251,12 @@
     }
     $("statsAccount").innerHTML = '<option value="">全局 · 全部账号</option>';
     $("statsAccount")._sourceHTML = "";
+    state.statsSingleDay = "";
+    $("statsSingleDay").value = "";
+    $("usageSingleDayStatus").textContent = "";
+    $("statsStart").value = "";
+    $("statsEnd").value = "";
+    state.statsDatesTouched = false;
     $("statsTable").querySelector("tbody").innerHTML = "";
     $("statsTable").querySelector("tbody")._sourceHTML = "";
     state.dailyVersion++;
@@ -260,8 +268,12 @@
     state.dailyDimension = "account";
     $("dailyRange").textContent = "";
     $("dailyInfo").textContent = "等待统计";
+    state.dailySingleDay = "";
+    $("dailySingleDay").value = "";
+    $("dailySingleDayStatus").textContent = "";
     $("dailyStart").value = "";
     $("dailyEnd").value = "";
+    state.dailyDatesTouched = false;
     $("dailyMetric").value = "tokens";
     $("dailyDimension").value = "account";
     $("dailyChart").innerHTML = "";
@@ -948,8 +960,13 @@
     if (renderKey === state.statsRenderKey) return;
     var currentTTFT = data.ttftMetric === "first_token_v2";
     var tokenTime = function (row) { return currentTTFT ? row.avgTtftMs : null; };
-    $("statsStart").value = data.start;
-    $("statsEnd").value = data.end;
+    if (state.statsSingleDay) {
+      $("statsStart").value = state.statsSingleDay;
+      $("statsEnd").value = state.statsSingleDay;
+    } else {
+      $("statsStart").value = data.start;
+      $("statsEnd").value = data.end;
+    }
     var choice = state.statsAccount || data.account || "";
     var siteScope = choice === "site:cn" || choice === "site:intl";
     var scopeOption = function (value, label) {
@@ -963,6 +980,7 @@
     if (!siteScope && !(data.accounts || []).some(function (a) { return a.id === choice; })) choice = "";
     $("statsAccount").value = choice;
     state.statsAccount = choice;
+    syncSingleDayStatus("statsSingleDay", "usageSingleDayStatus", state.statsSingleDay, data.start, data.end);
     var coverage = (s.tokenSamples || 0) + "/" + (s.requests || 0) + " 请求有 Token";
     setHTMLIfChanged($("usageSummary"),
       statsCard("总消耗 Token", s.tokenSamples ? statsNumber(s.tokens) : "—", "输入 " + statsNumber(s.inputTokens) +
@@ -1172,8 +1190,14 @@
     if (!siteScope && !(data.accounts || []).some(function (a) { return a.id === choice; })) choice = "";
     $("dailyScope").value = choice;
     state.dailyScope = choice;
-    if (document.activeElement !== $("dailyStart")) $("dailyStart").value = data.start;
-    if (document.activeElement !== $("dailyEnd")) $("dailyEnd").value = data.end;
+    if (state.dailySingleDay) {
+      $("dailyStart").value = state.dailySingleDay;
+      $("dailyEnd").value = state.dailySingleDay;
+    } else {
+      if (document.activeElement !== $("dailyStart")) $("dailyStart").value = data.start;
+      if (document.activeElement !== $("dailyEnd")) $("dailyEnd").value = data.end;
+    }
+    syncSingleDayStatus("dailySingleDay", "dailySingleDayStatus", state.dailySingleDay, data.start, data.end);
     var parts = ["合计 " + statsNumber(s.requests || 0) + " 次调用",
       s.tokenSamples ? "Token " + statsNumber(s.tokens) : "Token —（无样本）",
       s.creditSamples ? "积分 " + statsCredit(s.credits) : "积分 —（无样本）"];
@@ -1220,13 +1244,45 @@
     });
   }
 
+  function syncSingleDayStatus(inputId, statusId, day, responseStart, responseEnd) {
+    var status = $(statusId);
+    if (!status) return;
+    var value = $(inputId).value || "";
+    if (value && (responseStart !== value || responseEnd !== value)) {
+      status.textContent = "单日 " + value + " 超出当前统计保留范围，查询已按服务端的 " + responseStart + " → " + responseEnd + " 展示。";
+    } else {
+      status.textContent = "";
+    }
+  }
+
+  function applySingleDay(prefix, value, statusId) {
+    var single = $(prefix + "SingleDay");
+    var start = $(prefix + "Start");
+    var end = $(prefix + "End");
+    var day = value || "";
+    single.value = day;
+    if (day) {
+      start.value = day;
+      end.value = day;
+      state[prefix + "SingleDay"] = day;
+      state[prefix + "DatesTouched"] = true;
+      var status = $(statusId);
+      if (status) status.textContent = "";
+    } else {
+      state[prefix + "SingleDay"] = "";
+      state[prefix + "DatesTouched"] = false;
+      start.value = "";
+      end.value = "";
+    }
+  }
+
   function changeDailyFilter(resetDates) {
     state.dailyVersion++;
     state.dailyLastPoll = 0;
     if (resetDates) {
       $("dailyStart").value = "";
       $("dailyEnd").value = "";
-      state.dailyDatesTouched = false;
+      applySingleDay("daily", "", "dailySingleDayStatus");
     }
     state.dailyScope = $("dailyScope").value || "";
     return loadDaily(true);
@@ -1237,6 +1293,7 @@
     state.statsPending = true;
     var version = state.statsVersion, key = state.apiKey;
     var params = ["period=" + encodeURIComponent($("statsPeriod").value || "day")];
+    if (state.statsSingleDay) params[0] = "period=day";
     var scope = state.statsAccount || "";
     if (scope.indexOf("site:") === 0) params.push("site=" + encodeURIComponent(scope.slice(5)));
     else if (scope) params.push("account=" + encodeURIComponent(scope));
@@ -1271,11 +1328,27 @@
     if (resetDates) {
       $("statsStart").value = "";
       $("statsEnd").value = "";
-      state.statsDatesTouched = false;
+      applySingleDay("stats", "", "usageSingleDayStatus");
     }
     state.statsAccount = $("statsAccount").value || "";
     rememberStatsFilter();
     return loadStats(true);
+  }
+
+  function clearSingleDay(prefix, statusId) {
+    if (!state[prefix + "SingleDay"]) return;
+    applySingleDay(prefix, "", statusId);
+    var currentStart = $(prefix + "Start").value;
+    var currentEnd = $(prefix + "End").value;
+    if (!currentStart && !currentEnd) {
+      state[prefix + "DatesTouched"] = false;
+    }
+    if (prefix === "stats") {
+      rememberStatsFilter();
+      changeStatsFilter(false);
+    } else {
+      changeDailyFilter(false);
+    }
   }
 
   var SITE_LABEL = { cn: "国内站", intl: "国际站" };
@@ -1373,7 +1446,17 @@
     if (!saved) return;
     if (saved.period) $("statsPeriod").value = saved.period;
     state.statsAccount = saved.account;
-    if (saved.start || saved.end) {
+    if (saved.singleDay) {
+      state.statsSingleDay = saved.singleDay;
+      $("statsSingleDay").value = saved.singleDay;
+      $("statsStart").value = saved.singleDay;
+      $("statsEnd").value = saved.singleDay;
+      state.statsDatesTouched = true;
+    } else if (saved.start || saved.end) {
+      if (saved.start && saved.start === saved.end) {
+        state.statsSingleDay = saved.start;
+        $("statsSingleDay").value = saved.start;
+      }
       $("statsStart").value = saved.start;
       $("statsEnd").value = saved.end;
       state.statsDatesTouched = true;
@@ -2666,6 +2749,13 @@
     ["statsStart", "statsEnd"].forEach(function (id) {
       $(id).addEventListener("change", function () { state.statsDatesTouched = true; });
     });
+    $("statsSingleDay").addEventListener("change", function () {
+      applySingleDay("stats", this.value, "usageSingleDayStatus");
+      rememberStatsFilter();
+      changeStatsFilter(false);
+    });
+    $("statsStart").addEventListener("change", function () { clearSingleDay("stats", "usageSingleDayStatus"); });
+    $("statsEnd").addEventListener("change", function () { clearSingleDay("stats", "usageSingleDayStatus"); });
     $("apiKey").value = state.apiKey;
     initTheme();
     $("saveKey").addEventListener("click", saveKey);
@@ -2685,6 +2775,12 @@
     ["dailyStart", "dailyEnd"].forEach(function (id) {
       $(id).addEventListener("change", function () { state.dailyDatesTouched = true; });
     });
+    $("dailySingleDay").addEventListener("change", function () {
+      applySingleDay("daily", this.value, "dailySingleDayStatus");
+      changeDailyFilter(false);
+    });
+    $("dailyStart").addEventListener("change", function () { clearSingleDay("daily", "dailySingleDayStatus"); });
+    $("dailyEnd").addEventListener("change", function () { clearSingleDay("daily", "dailySingleDayStatus"); });
     // 图表 viewBox 跟随容器宽度，窗口尺寸变化后重绘一次（用 rAF 合并连续事件）。
     var statsResizePending = false;
     window.addEventListener("resize", function () {

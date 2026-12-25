@@ -611,6 +611,8 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 
 #statsInfo:empty,
 #statsFilterStatus:empty,
+#usageSingleDayStatus:empty,
+#dailySingleDayStatus:empty,
 #accountAlertsInfo:empty { display: none; }
 
 .stats-chart svg {
