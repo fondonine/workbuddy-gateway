@@ -78,6 +78,7 @@ function fixture(fetchImpl = async () => response(200, {}), cookies = new Map(),
     , renderStats, loadStats, changeStatsFilter, loadLogs, statsLineChart, statsComboChart, statsDuration, statsNumber, statsCredit
     , openAddAccount, startAddAccount, pollAddAccount, closeAddAccount, accountRowActions
     , initStatsFilter, writeStatsFilterCookie, readStatsFilterCookie, bindStatsChartHover
+    , initDailyFilter, writeDailyFilterCookie, readDailyFilterCookie, todayInShanghai
     , applySingleDay, clearSingleDay, syncSingleDayStatus, changeDailyFilter, loadDaily
   };})();`);
   vm.createContext(context);
@@ -1218,7 +1219,7 @@ test("统计轮询仅服务器时钟变化时复用图表，跨未来桶边界�
   Object.defineProperty(chart, "innerHTML", {configurable: true,
     get: () => markup, set: value => { markup = value; writes++; }});
   const start = Date.parse("2026-10-27T08:00:00+08:00");
-  const data = statsPayload({serverTime: start + 1000, buckets: [
+  const data = statsPayload({dataRevision: 1, serverTime: start + 1000, buckets: [
     statsBucket("08:00", {start, requests: 1, tokens: 100, tokenSamples: 1}),
     statsBucket("09:00", {start: start + 3600000}),
   ]});
@@ -1235,13 +1236,17 @@ test("统计轮询仅服务器时钟变化时复用图表，跨未来桶边界�
   f.element("latencyChart").clientWidth = 1200;
   f.review.renderStats({...data, serverTime: start + 3600001});
   assert.equal(writes, 3, "窗口改变必须更新viewBox");
-  const changed = {...data, serverTime: start + 3600001,
+  const changed = {...data, dataRevision: 2, serverTime: start + 3600001,
     summary: {...data.summary, tokens: 1000}};
   f.review.renderStats(changed);
   assert.equal(writes, 4, "真实统计变化不能被缓存吞掉");
+  const advanced = {...changed, serverTime: start + 3600002,
+    summary: {...changed.summary, requests: changed.summary.requests + 1}};
+  f.review.renderStats(advanced);
+  assert.equal(writes, 5, "同小时内请求跨过服务器时间截止点也应更新图表");
   f.review.lockDashboard();
-  f.review.renderStats(changed);
-  assert.equal(writes, 5, "退出登录清空后必须允许重新渲染");
+  f.review.renderStats(advanced);
+  assert.equal(writes, 6, "退出登录清空后必须允许重新渲染");
   audit("统计相同数据复用通过", {clock_only_skipped: true, future_boundary_redraw: true,
     width_and_data_redraw: true, logout_resets_cache: true});
 });
@@ -1540,12 +1545,42 @@ test("共享四项读数区分空闲桶和缺失usage，不更改原始统计", 
   audit("共享读数空样本口径通过", {idle_zero: true, unknown_usage_preserved: true});
 });
 
+test("闰年小时图保留全年时间点与末小时读数", () => {
+  const start = Date.parse("2024-01-01T00:00:00+08:00");
+  const buckets = Array.from({length: 8784}, (_, i) => statsBucket(String(i), {
+    start: start + i * 3600000, tokens: i, tokenSamples: 1
+  }));
+  const f = fixture();
+  f.review.renderStats(statsPayload({period: "hour", start: "2024-01-01", end: "2024-12-31",
+    dataRevision: 1, serverTime: start + 8784 * 3600000, buckets}));
+  const chart = f.element("usageChart")._chartModel;
+  assert.equal(chart.count, 8784);
+  assert.equal(chart.hoverRow(8783).lines[0].value, 8783);
+  assert.equal(chart.hoverRow(8783).x, chart.left + chart.plotW);
+});
+
+test("统计超限保留上次图表、实际日期和账号", async () => {
+  const data = statsPayload({period: "day", start: "2026-01-01", end: "2026-01-10", dataRevision: 1});
+  const f = fixture(async url => url.startsWith("/admin/api/stats?")
+    ? response(400, {error: "统计范围最多 1 年，起止日期均计入"}) : response(204, {}));
+  f.review.state.apiKey = "synthetic-admin";
+  f.review.renderStats(data);
+  const chart = f.element("usageChart")._chartModel;
+  f.review.state.statsAccount = "site:cn";
+  f.element("statsEnd").value = "2027-01-01";
+  await f.review.loadStats(true);
+  assert.equal(f.review.state.statsAccount, "site:cn");
+  assert.equal(f.element("usageChart")._chartModel, chart);
+  assert.equal(f.element("statsDisplayedDates").textContent, "2026-01-01 至 2026-01-10 · UTC+8");
+  assert.match(f.element("statsInfo").textContent, /上次成功/);
+});
+
 test("未来时间桶不补零、不画点线柱；保留过去零值和两图对齐并使用服务端时间", () => {
   const f = fixture(), now = Date.parse("2026-10-24T11:30:00+08:00");
   const payload = statsPayload({serverTime: now});
   payload.buckets = ["2026-10-24T09:00:00+08:00", "2026-10-24T10:00:00+08:00",
     "2026-10-24T11:00:00+08:00", "2026-10-24T12:00:00+08:00", "2026-10-25T00:00:00+08:00"]
-    .map((at, i) => statsBucket(at, {start: Date.parse(at), ...(i === 0 || i >= 3
+    .map((at, i) => statsBucket(at.slice(0, 16).replace("T", " ") + " UTC+8", {start: Date.parse(at), ...(i === 0 || i >= 3
       ? {tokens: i ? 1e12 : 300, tokenSamples: 1, credits: i ? 1e9 : 2, creditSamples: 1}
       : {})}));
   payload.modelLatency = [{model: "synthetic-model", avgLatencyMs: [1000, null, 1200, 1e12, 1e12],
@@ -1569,6 +1604,7 @@ test("未来时间桶不补零、不画点线柱；保留过去零值和两图�
   f.element("statsCharts").getBoundingClientRect = () => ({left: 0, top: 0, width: 900, height: 700});
   const usageHover = hoverChart(f, "usageChart", {left: 0, top: 0, width: 900, height: 280});
   usageHover.move(3);
+  assert.match(usageHover.tooltip.innerHTML, /2026-10-24 12:00 UTC\+8/);
   assert.match(usageHover.tooltip.innerHTML, /未到该时间/);
   assert.equal((usageHover.tooltip.innerHTML.match(/class="chart-tooltip-row"/g) || []).length, 4);
   assert.equal(usageHover.dots[0].attributes.visibility, "hidden");
@@ -1889,6 +1925,36 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   audit("账号新增与删除通过", {default_name_no_path: true, confirm_required: true});
 });
 
+test("统计按模型与站点组合查询，保留无调用的选择并可恢复全部", async () => {
+  const calls = [];
+  const f = fixture(async (url) => {
+    if (!url.startsWith("/admin/api/stats?")) return response(200, {});
+    calls.push(url);
+    const model = new URL(url, "http://localhost").searchParams.get("model") || "";
+    return response(200, statsPayload({dataRevision: 3, model, modelChoices: ["x+y", "other"],
+      models: model ? [{model}] : statsPayload().models}));
+  });
+  f.review.state.apiKey = "synthetic-admin";
+  f.element("statsAccount").value = "site:cn";
+  const select = f.element("statsModel");
+  select.value = "x+y";
+  await f.review.changeStatsFilter(false);
+  assert.match(calls.at(-1), /site=cn&model=x%2By/);
+  assert.match(select.innerHTML, /other/);
+  const restored = fixture(async () => response(200, {}), new Map(f.cookies));
+  restored.review.initStatsFilter();
+  assert.equal(restored.review.state.statsModel, "x+y");
+  select.value = "other";
+  await f.review.changeStatsFilter(false);
+  assert.match(f.element("statsTable").querySelector("tbody").innerHTML, /other/);
+  f.review.renderStats(statsPayload({model: "other", modelChoices: [], models: []}));
+  assert.equal(select.value, "other");
+  assert.match(select.innerHTML, /无调用/);
+  select.value = "";
+  await f.review.changeStatsFilter(false);
+  assert.doesNotMatch(calls.at(-1), /model=/);
+});
+
 test("统计筛选记进 Cookie：粒度/范围/日期可恢复，失效账号退回全局", async () => {
   const f = fixture(async () => response(200, statsPayload({account: "acc-a"})));
   f.review.state.apiKey = "synthetic-admin";
@@ -2007,6 +2073,50 @@ test("单日数据控件：用量与性能、模型排名、每日用量均可�
   assert.equal(f.element("dailyStart").value, "");
   assert.equal(f.element("dailyEnd").value, "");
   audit("单日数据控件通过", {usage: true, model_rank: true, daily: true, cookie_restored: true});
+});
+
+test("单日控件首次默认北京时间今天，两个页面分别记忆用户选择", async () => {
+  const clock = Date.parse("2026-10-24T16:30:00Z");
+  const calls = [];
+  const f = fixture(async (url) => {
+    calls.push(url);
+    if (url.indexOf("/admin/api/stats?") === 0) {
+      const start = (url.match(/[?&]start=(\d{4}-\d{2}-\d{2})/) || [])[1];
+      const end = (url.match(/[?&]end=(\d{4}-\d{2}-\d{2})/) || [])[1];
+      return response(200, statsPayload({start: start || "2026-10-25", end: end || "2026-10-25"}));
+    }
+    return response(200, {});
+  }, new Map(), clock);
+  f.review.state.apiKey = "synthetic-date-key";
+  f.review.initStatsFilter();
+  f.review.initDailyFilter();
+  assert.equal(f.review.todayInShanghai(), "2026-10-25");
+  for (const prefix of ["stats", "daily"]) {
+    assert.equal(f.element(prefix + "SingleDay").value, "2026-10-25");
+    assert.equal(f.element(prefix + "Start").value, "");
+    assert.equal(f.element(prefix + "End").value, "");
+  }
+  await f.review.loadStats(true);
+  await f.review.loadDaily(true);
+  assert.equal(f.cookies.has("gateway_stats_filter"), false, "仅默认日期不应冻结为记忆值");
+  assert.equal(f.cookies.has("gateway_daily_filter"), false, "仅默认日期不应写入每日用量 Cookie");
+
+  f.review.applySingleDay("stats", "2026-10-05", "usageSingleDayStatus");
+  await f.review.changeStatsFilter(false);
+  f.review.applySingleDay("daily", "2026-10-06", "dailySingleDayStatus");
+  await f.review.changeDailyFilter(false);
+  assert.equal(JSON.parse(decodeURIComponent(f.cookies.get("gateway_stats_filter"))).singleDay, "2026-10-05");
+  assert.equal(JSON.parse(decodeURIComponent(f.cookies.get("gateway_daily_filter"))).singleDay, "2026-10-06");
+  assert(calls.some(url => url === "/admin/api/stats?period=day"), "首次查询应保留服务端的最近一个月默认区间");
+
+  const restored = fixture(async () => response(200, statsPayload()), new Map(f.cookies), clock);
+  restored.review.initStatsFilter();
+  restored.review.initDailyFilter();
+  assert.equal(restored.element("statsSingleDay").value, "2026-10-05");
+  assert.equal(restored.element("dailySingleDay").value, "2026-10-06");
+  assert.equal(restored.element("dailyStart").value, "2026-10-06");
+  assert.equal(restored.element("dailyEnd").value, "2026-10-06");
+  audit("单日默认与记忆通过", {default_shanghai_today: true, stats_restored: true, daily_restored: true});
 });
 
 test("告警条目排成一行且不再有日志跳转；统计范围可按站点筛选；版本号可点", async () => {

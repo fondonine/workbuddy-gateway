@@ -54,8 +54,10 @@
     addAccountPoll: 0,
     addAccountDeadline: 0,
     statsAccount: "",
+    statsModel: "",
     statsDatesTouched: false,
     statsSingleDay: "",
+    statsSingleDayTouched: false,
     dailyPending: false,
     dailyVersion: 0,
     dailyLastPoll: 0,
@@ -64,6 +66,7 @@
     dailyScope: "",
     dailyDatesTouched: false,
     dailySingleDay: "",
+    dailySingleDayTouched: false,
     dailyMetric: "tokens",
     dailyDimension: "account"
   };
@@ -241,9 +244,10 @@
     state.statsRenderKey = "";
     hideAllStatsChartHover();
     statsChartControllers = [];
-    ["usageSummary", "usageChart", "latencyChart", "statsInfo", "statsRange"].forEach(function (id) {
+    ["usageSummary", "usageChart", "latencyChart", "statsInfo", "statsRange", "statsDisplayedDates"].forEach(function (id) {
       $(id).textContent = "";
       $(id)._sourceHTML = "";
+      $(id)._chartModel = null;
     });
     if ($("latencyLegend")) {
       $("latencyLegend").textContent = "";
@@ -252,11 +256,14 @@
     $("statsAccount").innerHTML = '<option value="">全局 · 全部账号</option>';
     $("statsAccount")._sourceHTML = "";
     state.statsSingleDay = "";
+    state.statsSingleDayTouched = false;
     $("statsSingleDay").value = "";
     $("usageSingleDayStatus").textContent = "";
     $("statsStart").value = "";
     $("statsEnd").value = "";
     state.statsDatesTouched = false;
+    $("statsModel").innerHTML = '<option value="">全部模型</option>';
+    $("statsModel")._sourceHTML = "";
     $("statsTable").querySelector("tbody").innerHTML = "";
     $("statsTable").querySelector("tbody")._sourceHTML = "";
     state.dailyVersion++;
@@ -269,6 +276,7 @@
     $("dailyRange").textContent = "";
     $("dailyInfo").textContent = "等待统计";
     state.dailySingleDay = "";
+    state.dailySingleDayTouched = false;
     $("dailySingleDay").value = "";
     $("dailySingleDayStatus").textContent = "";
     $("dailyStart").value = "";
@@ -281,6 +289,8 @@
     $("dailyScope")._sourceHTML = "";
     $("dailyTable").querySelector("tbody").innerHTML = "";
     $("dailyTable").querySelector("tbody")._sourceHTML = "";
+    initStatsFilter();
+    initDailyFilter();
     state.accountAlertsGeneration++;
     state.accountAlertsLastPoll = 0;
     state.lastAccountAlerts = null;
@@ -550,7 +560,7 @@
   // 原生 SVG，不访问 CDN。折线默认跨过无样本时间桶连接相邻样本；
   // series.connectZero=true 时把无样本桶按 0 画（用量图使用）。
   // 柱形仍只在有样本的桶出现；opts = {lines, bars, title, leftFormat, rightFormat, box}。
-  function statsComboChart(buckets, opts) {
+  function statsComboChart(buckets, opts, container) {
     opts = opts || {};
     var lines = opts.lines || [], bars = opts.bars || [];
     var title = opts.title || "";
@@ -596,6 +606,7 @@
     // 窄屏把日期缩成 MM-DD；刻度数量按可用宽度反推，避免标签互相重叠。
     var narrow = width < 520;
     var tickLabel = function (text) {
+      if (/^\d{4}-\d{2}-\d{2} \d{2}:00 UTC\+8$/.test(text)) return text.slice(5, 16);
       return narrow && /^\d{4}-\d{2}-\d{2}$/.test(text) ? text.slice(5) : text;
     };
     var widest = 0;
@@ -636,7 +647,7 @@
       out += '<text class="chart-label" text-anchor="' + t.anchor + '" x="' + t.tx + '" y="' + (height - 12) + '">' +
         esc(tickLabel(buckets[t.i].label)) + '</text>';
     });
-    var model = {width: width, height: height, left: left, top: top, plotW: plotW, plotH: plotH, count: buckets.length, buckets: []};
+    var model = {width: width, height: height, left: left, top: top, plotW: plotW, plotH: plotH, count: buckets.length};
     if (bars.length) {
       // 柱组必须居中在该桶折线点的时间位置上，否则柱会比线偏半个桶位；
       // 只做 SVG 边界保护，正常尺寸下不会触发。
@@ -669,13 +680,17 @@
         }
         var xx = x(i), yy = yLeft(value);
         points.push((points.length ? "L" : "M") + xx.toFixed(2) + "," + yy.toFixed(2));
-        out += '<circle class="series-' + s.color + '" cx="' + xx.toFixed(2) + '" cy="' + yy.toFixed(2) +
-          '" r="' + (buckets.length > 80 ? 1.8 : 3.2) + '"></circle>';
+        if (buckets.length <= plotW || points.length === 1) {
+          out += '<circle class="series-' + s.color + '" cx="' + xx.toFixed(2) + '" cy="' + yy.toFixed(2) +
+            '" r="' + (buckets.length > 80 ? 1.8 : 3.2) + '"></circle>';
+        }
       });
       if (points.length) paths.push(points.join(" "));
       paths.forEach(function (p) { out += '<path class="chart-line series-' + s.color + '" d="' + p + '"/>'; });
     });
-    buckets.forEach(function (b, i) {
+    // 全年可达 8784 小时，大图只在悬停时格式化当前小时的读数。
+    function hoverRow(i) {
+      var b = buckets[i];
       var row = {label: b.label, x: x(i), future: statsBucketIsFuture(b, now), lines: [], bars: []};
       lines.forEach(function (s) {
         var value = lineValue(s, b, i);
@@ -693,8 +708,8 @@
       if (row.future && row.readout) row.readout = row.readout.map(function (item) {
         return {label: item.label, color: item.color, display: "—"};
       });
-      model.buckets.push(row);
-    });
+      return row;
+    }
     // 十字线、命中点和浮层都由同一份几何模型驱动，避免 SVG 缩放后坐标漂移。
     out += '<line class="chart-crosshair" x1="0" y1="0" x2="0" y2="0" visibility="hidden"/>' +
       '<g class="chart-hover-dots">';
@@ -704,7 +719,16 @@
     out += '</g><rect class="chart-hover-area" x="' + left + '" y="' + top + '" width="' + plotW + '" height="' + plotH +
       '" fill="transparent" pointer-events="all"/>';
     out += '</svg><div class="chart-tooltip" hidden></div></div>';
-    return out.replace('data-chart-model=""', 'data-chart-model="' + esc(JSON.stringify(model)) + '"');
+    if (container) container._chartModel = model;
+    if (buckets.length <= 96) {
+      model.buckets = buckets.map(function (_, i) { return hoverRow(i); });
+      return out.replace('data-chart-model=""', function () {
+        return 'data-chart-model="' + esc(JSON.stringify(model)) + '"';
+      });
+    }
+    model.hoverRow = hoverRow;
+    model.x = x;
+    return out;
   }
 
   function bindStatsChartHover(container) {
@@ -712,9 +736,11 @@
     var svg = container.querySelector("svg");
     var tooltip = container.querySelector(".chart-tooltip");
     if (!svg || !tooltip || !svg.getAttribute) return;
-    var model;
-    try { model = JSON.parse(svg.getAttribute("data-chart-model") || "{}"); } catch (_) { return; }
-    if (!model.buckets || !model.buckets.length) return;
+    var model = container._chartModel || null;
+    if (!model) {
+      try { model = JSON.parse(svg.getAttribute("data-chart-model") || "{}"); } catch (_) { return; }
+    }
+    if (!model.hoverRow && (!model.buckets || !model.buckets.length)) return;
     var area = svg.querySelector(".chart-hover-area");
     var cross = svg.querySelector(".chart-crosshair");
     var dots = svg.querySelectorAll ? svg.querySelectorAll(".chart-hover-dot") : [];
@@ -731,7 +757,7 @@
       plottedIndex = -1;
     };
     var show = function (index, withTooltip, pointer, rect) {
-      var row = model.buckets[index];
+      var row = model.hoverRow ? model.hoverRow(index) : model.buckets[index];
       if (!row) return;
       // Only the active pane needs a tooltip or a size measurement. Build its
       // content once per bucket, not once per physical pointer event.
@@ -805,10 +831,9 @@
           {left: 0, top: 0, width: model.width, height: model.height};
       },
       position: function (index, rect) {
-        var row = model.buckets[index];
-        if (!row) return null;
+        var rowX = model.x ? model.x(index) : model.buckets[index].x;
         var scale = rect.height / model.height;
-        return {x: rect.left + row.x * rect.width / model.width,
+        return {x: rect.left + rowX * rect.width / model.width,
           top: rect.top + model.top * scale, bottom: rect.top + (model.top + model.plotH) * scale};
       }
     };
@@ -935,8 +960,33 @@
     var el = $(id);
     if (!el) return;
     statsChartControllers = statsChartControllers.filter(function (c) { return c.id !== id; });
-    el.innerHTML = statsComboChart(buckets, opts);
+    el._chartModel = null;
+    el.innerHTML = statsComboChart(buckets, opts, el);
     bindStatsChartHover(el);
+  }
+
+  function computeStatsRenderKey(data, accountChoice, chartWidth, chartNow) {
+    var rows = data.buckets || [];
+    var firstStart = rows.length ? rows[0].start : 0;
+    var lastStart = rows.length ? rows[rows.length - 1].start : 0;
+    var futureCount = 0;
+    for (var i = 0; i < rows.length; i++) {
+      if (statsBucketIsFuture(rows[i], chartNow)) futureCount++;
+    }
+    // A request can cross the server time cutoff without changing the stored revision.
+    // Legacy responses without a revision use the payload itself as the render key.
+    if (data.dataRevision !== undefined && data.dataRevision !== null && Number(data.dataRevision) > 0) {
+      return [
+        "rev", data.dataRevision, data.summary && data.summary.requests, data.period || "", data.start || "", data.end || "",
+        data.account || "", data.site || "", accountChoice || "", JSON.stringify([data.model, data.modelChoices]), chartWidth,
+        rows.length, firstStart, lastStart, futureCount
+      ].join("|");
+    }
+    var payload = {};
+    Object.keys(data).forEach(function (key) {
+      if (key !== "serverTime" && key !== "storage") payload[key] = data[key];
+    });
+    return JSON.stringify([payload, accountChoice, chartWidth, futureCount, firstStart, lastStart]);
   }
 
   function renderStats(data) {
@@ -948,15 +998,9 @@
     };
     var chartWidth = Math.min(chartBox("usageChart").w, chartBox("latencyChart").w);
     var chartNow = statsChartNow(data.serverTime);
-    var payload = {};
-    Object.keys(data).forEach(function (key) {
-      if (key !== "serverTime" && key !== "storage") payload[key] = data[key];
-    });
-    // A changing server clock alone is not new chart data. Still redraw at a
-    // future-bucket boundary, on a filter change, or when the viewport changes.
-    var renderKey = JSON.stringify([payload, state.statsAccount, chartWidth,
-      rows.map(function (row) { return statsBucketIsFuture(row, chartNow); })]);
+    var renderKey = computeStatsRenderKey(data, state.statsAccount, chartWidth, chartNow);
     $("statsInfo").textContent = store.message || "";
+    $("statsDisplayedDates").textContent = data.start + " 至 " + data.end + " · UTC+8" + (data.model ? " · " + data.model : "");
     if (renderKey === state.statsRenderKey) return;
     var currentTTFT = data.ttftMetric === "first_token_v2";
     var tokenTime = function (row) { return currentTTFT ? row.avgTtftMs : null; };
@@ -981,6 +1025,15 @@
     $("statsAccount").value = choice;
     state.statsAccount = choice;
     syncSingleDayStatus("statsSingleDay", "usageSingleDayStatus", state.statsSingleDay, data.start, data.end);
+    var modelChoice = state.statsModel || "";
+    var choices = data.modelChoices || [];
+    var missing = modelChoice && choices.indexOf(modelChoice) < 0;
+    if (missing) choices = [modelChoice].concat(choices);
+    setHTMLIfChanged($("statsModel"), '<option value="">全部模型</option>' + choices.map(function (name) {
+      var label = missing && name === modelChoice ? name + "（无调用）" : name;
+      return '<option value="' + esc(name) + '">' + esc(label) + '</option>';
+    }).join(""));
+    $("statsModel").value = modelChoice;
     var coverage = (s.tokenSamples || 0) + "/" + (s.requests || 0) + " 请求有 Token";
     setHTMLIfChanged($("usageSummary"),
       statsCard("总消耗 Token", s.tokenSamples ? statsNumber(s.tokens) : "—", "输入 " + statsNumber(s.inputTokens) +
@@ -1217,7 +1270,7 @@
     var scope = state.dailyScope || "";
     if (scope.indexOf("site:") === 0) params.push("site=" + encodeURIComponent(scope.slice(5)));
     else if (scope) params.push("account=" + encodeURIComponent(scope));
-    if (state.dailyDatesTouched) {
+    if (state.dailySingleDay || state.dailyDatesTouched) {
       ["start", "end"].forEach(function (field) {
         var value = $(field === "start" ? "dailyStart" : "dailyEnd").value;
         if (value) params.push(field + "=" + encodeURIComponent(value));
@@ -1229,15 +1282,15 @@
       renderDaily(data);
       state.dailyLastPoll = Date.now();
     }).catch(function (err) {
-      if (err && err.status === 400 && state.dailyScope) {
+      if (version !== state.dailyVersion || key !== state.apiKey) return;
+      if (err && err.status === 400 && err.detail === "账号统计标识不存在" && state.dailyScope) {
         state.dailyScope = "";
         state.dailyVersion++;
         return;
       }
-      if (version === state.dailyVersion && key === state.apiKey) {
-        $("dailyInfo").textContent = state.lastDailyStats ? "每日用量读取失败，表格保留上次结果；请检查筛选日期或稍后重试。" :
-          "每日用量读取失败，请检查筛选日期或稍后重试。";
-      }
+      state.dailyLastPoll = Date.now();
+      $("dailyInfo").textContent = state.lastDailyStats ? "每日用量读取失败，表格保留上次结果；请检查筛选日期或稍后重试。" :
+        "每日用量读取失败，请检查筛选日期或稍后重试。";
     }).then(function () {
       state.dailyPending = false;
       if (version !== state.dailyVersion && hasAdminAccess()) return loadDaily(true);
@@ -1255,36 +1308,27 @@
     }
   }
 
-  function applySingleDay(prefix, value, statusId) {
-    var single = $(prefix + "SingleDay");
+  function applySingleDay(prefix, value, statusId, keepRange, remember) {
     var start = $(prefix + "Start");
     var end = $(prefix + "End");
     var day = value || "";
-    single.value = day;
-    if (day) {
+    $(prefix + "SingleDay").value = day;
+    state[prefix + "SingleDay"] = day;
+    state[prefix + "SingleDayTouched"] = remember !== false;
+    $(statusId).textContent = "";
+    if (!keepRange) {
       start.value = day;
       end.value = day;
-      state[prefix + "SingleDay"] = day;
-      state[prefix + "DatesTouched"] = true;
-      var status = $(statusId);
-      if (status) status.textContent = "";
-    } else {
-      state[prefix + "SingleDay"] = "";
-      state[prefix + "DatesTouched"] = false;
-      start.value = "";
-      end.value = "";
     }
+    state[prefix + "DatesTouched"] = !!(start.value || end.value);
   }
 
   function changeDailyFilter(resetDates) {
     state.dailyVersion++;
     state.dailyLastPoll = 0;
-    if (resetDates) {
-      $("dailyStart").value = "";
-      $("dailyEnd").value = "";
-      applySingleDay("daily", "", "dailySingleDayStatus");
-    }
+    if (resetDates) applySingleDay("daily", "", "dailySingleDayStatus");
     state.dailyScope = $("dailyScope").value || "";
+    writeDailyFilterCookie();
     return loadDaily(true);
   }
 
@@ -1297,6 +1341,7 @@
     var scope = state.statsAccount || "";
     if (scope.indexOf("site:") === 0) params.push("site=" + encodeURIComponent(scope.slice(5)));
     else if (scope) params.push("account=" + encodeURIComponent(scope));
+    if (state.statsModel) params.push("model=" + encodeURIComponent(state.statsModel));
     ["start", "end"].forEach(function (field) {
       var value = $(field === "start" ? "statsStart" : "statsEnd").value;
       if (value) params.push(field + "=" + encodeURIComponent(value));
@@ -1308,14 +1353,16 @@
       renderStats(data);
       state.statsLastPoll = Date.now();
     }).catch(function (err) {
-      if (err && err.status === 400 && state.statsAccount) {
+      if (version !== state.statsVersion || key !== state.apiKey) return;
+      if (err && err.status === 400 && err.detail === "账号统计标识不存在" && state.statsAccount) {
         // 上次记住的账号已被删除时，退回全局查询而不是一直报错。
         state.statsAccount = "";
         rememberStatsFilter();
         state.statsVersion++;
         return;
       }
-      if (version === state.statsVersion && key === state.apiKey) $("statsInfo").textContent = "统计读取失败，图表保留上次结果；请检查筛选日期或稍后重试。";
+      state.statsLastPoll = Date.now();
+      $("statsInfo").textContent = state.lastStats ? "查询失败，图表仍显示上次成功查询的日期范围。" : "统计读取失败，请检查日期范围或稍后重试。";
     }).then(function () {
       state.statsPending = false;
       if (version !== state.statsVersion && hasAdminAccess()) return loadStats(true);
@@ -1325,30 +1372,17 @@
   function changeStatsFilter(resetDates) {
     state.statsVersion++;
     state.statsLastPoll = 0;
-    if (resetDates) {
-      $("statsStart").value = "";
-      $("statsEnd").value = "";
-      applySingleDay("stats", "", "usageSingleDayStatus");
-    }
+    if (resetDates) applySingleDay("stats", "", "usageSingleDayStatus");
     state.statsAccount = $("statsAccount").value || "";
+    state.statsModel = $("statsModel").value || "";
     rememberStatsFilter();
     return loadStats(true);
   }
 
-  function clearSingleDay(prefix, statusId) {
+  function clearSingleDay(prefix, statusId, keepRange) {
     if (!state[prefix + "SingleDay"]) return;
-    applySingleDay(prefix, "", statusId);
-    var currentStart = $(prefix + "Start").value;
-    var currentEnd = $(prefix + "End").value;
-    if (!currentStart && !currentEnd) {
-      state[prefix + "DatesTouched"] = false;
-    }
-    if (prefix === "stats") {
-      rememberStatsFilter();
-      changeStatsFilter(false);
-    } else {
-      changeDailyFilter(false);
-    }
+    applySingleDay(prefix, "", statusId, keepRange);
+    return prefix === "stats" ? changeStatsFilter(false) : changeDailyFilter(false);
   }
 
   var SITE_LABEL = { cn: "国内站", intl: "国际站" };
@@ -1391,10 +1425,24 @@
     quota_exhausted: "warn", expired: "warn", disabled: "danger"
   };
 
-  // Cookie 仅保存两个显示偏好，不包含管理 Key、凭据、配置或账号信息。
-  // 统计筛选（粒度/范围/起止日期）记在 Cookie 里，退出登录或重新打开页面都能恢复。
-  // 只保存用户真正改过的日期：没动过就留空，继续用默认的滚动区间，避免把默认区间冻结住。
+  // Cookie 仅保存显示偏好，不包含管理 Key、凭据、配置或账号信息。
+  // 统计筛选记在 Cookie 里，退出登录或重新打开页面都能恢复。
   var STATS_FILTER_COOKIE = "gateway_stats_filter";
+  var DAILY_FILTER_COOKIE = "gateway_daily_filter";
+
+  function todayInShanghai() {
+    return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+  }
+
+  function setDefaultSingleDay(prefix) {
+    var day = todayInShanghai();
+    $(prefix + "SingleDay").value = day;
+    $(prefix + "Start").value = "";
+    $(prefix + "End").value = "";
+    state[prefix + "SingleDay"] = "";
+    state[prefix + "SingleDayTouched"] = false;
+    state[prefix + "DatesTouched"] = false;
+  }
 
   function readCookieRaw(name) {
     try {
@@ -1426,6 +1474,10 @@
       return {
         period: periods.indexOf(saved.period) > -1 ? saved.period : "",
         account: typeof saved.account === "string" ? saved.account : "",
+        model: typeof saved.model === "string" ? saved.model : "",
+        // 旧版只保存起止日期。新版区分单日快捷查询和手动选择的同日起止区间。
+        singleDay: typeof saved.singleDay === "string" ? saved.singleDay :
+          (typeof saved.start === "string" && saved.start === saved.end ? saved.start : ""),
         start: typeof saved.start === "string" ? saved.start : "",
         end: typeof saved.end === "string" ? saved.end : ""
       };
@@ -1436,6 +1488,8 @@
     return writeCookieRaw(STATS_FILTER_COOKIE, JSON.stringify({
       period: $("statsPeriod").value || "day",
       account: state.statsAccount || "",
+      model: state.statsModel || "",
+      singleDay: state.statsSingleDayTouched ? (state.statsSingleDay || "") : "",
       start: state.statsDatesTouched ? ($("statsStart").value || "") : "",
       end: state.statsDatesTouched ? ($("statsEnd").value || "") : ""
     }));
@@ -1443,23 +1497,56 @@
 
   function initStatsFilter() {
     var saved = readStatsFilterCookie();
-    if (!saved) return;
-    if (saved.period) $("statsPeriod").value = saved.period;
-    state.statsAccount = saved.account;
-    if (saved.singleDay) {
-      state.statsSingleDay = saved.singleDay;
-      $("statsSingleDay").value = saved.singleDay;
-      $("statsStart").value = saved.singleDay;
-      $("statsEnd").value = saved.singleDay;
-      state.statsDatesTouched = true;
-    } else if (saved.start || saved.end) {
-      if (saved.start && saved.start === saved.end) {
-        state.statsSingleDay = saved.start;
-        $("statsSingleDay").value = saved.start;
+    if (saved) {
+      if (saved.period) $("statsPeriod").value = saved.period;
+      state.statsAccount = saved.account;
+      state.statsModel = saved.model;
+      if (saved.singleDay) {
+        applySingleDay("stats", saved.singleDay, "usageSingleDayStatus", false, true);
+      } else if (saved.start || saved.end) {
+        $("statsStart").value = saved.start;
+        $("statsEnd").value = saved.end;
+        state.statsDatesTouched = true;
+      } else {
+        setDefaultSingleDay("stats");
       }
-      $("statsStart").value = saved.start;
-      $("statsEnd").value = saved.end;
-      state.statsDatesTouched = true;
+      return;
+    }
+    setDefaultSingleDay("stats");
+  }
+
+  function readDailyFilterCookie() {
+    var raw = readCookieRaw(DAILY_FILTER_COOKIE);
+    if (!raw) return null;
+    try {
+      var saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return null;
+      return {
+        singleDay: typeof saved.singleDay === "string" ? saved.singleDay : "",
+        start: typeof saved.start === "string" ? saved.start : "",
+        end: typeof saved.end === "string" ? saved.end : ""
+      };
+    } catch (_) { return null; }
+  }
+
+  function writeDailyFilterCookie() {
+    return writeCookieRaw(DAILY_FILTER_COOKIE, JSON.stringify({
+      singleDay: state.dailySingleDayTouched ? (state.dailySingleDay || "") : "",
+      start: state.dailyDatesTouched ? ($("dailyStart").value || "") : "",
+      end: state.dailyDatesTouched ? ($("dailyEnd").value || "") : ""
+    }));
+  }
+
+  function initDailyFilter() {
+    var saved = readDailyFilterCookie();
+    if (saved && saved.singleDay) {
+      applySingleDay("daily", saved.singleDay, "dailySingleDayStatus", false, true);
+    } else if (saved && (saved.start || saved.end)) {
+      $("dailyStart").value = saved.start;
+      $("dailyEnd").value = saved.end;
+      state.dailyDatesTouched = true;
+    } else {
+      setDefaultSingleDay("daily");
     }
   }
 
@@ -2746,22 +2833,27 @@
     localStorage.removeItem("wb_gateway_api_key");
     initListFilters();
     initStatsFilter();
+    initDailyFilter();
     ["statsStart", "statsEnd"].forEach(function (id) {
-      $(id).addEventListener("change", function () { state.statsDatesTouched = true; });
+      $(id).addEventListener("change", function () {
+        state.statsDatesTouched = true;
+        clearSingleDay("stats", "usageSingleDayStatus", true);
+      });
     });
     $("statsSingleDay").addEventListener("change", function () {
       applySingleDay("stats", this.value, "usageSingleDayStatus");
-      rememberStatsFilter();
       changeStatsFilter(false);
     });
-    $("statsStart").addEventListener("change", function () { clearSingleDay("stats", "usageSingleDayStatus"); });
-    $("statsEnd").addEventListener("change", function () { clearSingleDay("stats", "usageSingleDayStatus"); });
     $("apiKey").value = state.apiKey;
     initTheme();
     $("saveKey").addEventListener("click", saveKey);
     $("statsApply").addEventListener("click", function () { changeStatsFilter(false); });
-    $("statsPeriod").addEventListener("change", function () { changeStatsFilter(true); });
+    $("statsPeriod").addEventListener("change", function () {
+      if (state.statsSingleDay) return clearSingleDay("stats", "usageSingleDayStatus", state.statsSingleDayTouched);
+      changeStatsFilter(!state.statsDatesTouched);
+    });
     $("statsAccount").addEventListener("change", function () { changeStatsFilter(false); });
+    $("statsModel").addEventListener("change", function () { changeStatsFilter(false); });
     $("dailyApply").addEventListener("click", function () { changeDailyFilter(false); });
     $("dailyScope").addEventListener("change", function () { changeDailyFilter(false); });
     $("dailyMetric").addEventListener("change", function () {
@@ -2773,14 +2865,15 @@
       if (state.lastDailyStats) renderDaily(state.lastDailyStats);
     });
     ["dailyStart", "dailyEnd"].forEach(function (id) {
-      $(id).addEventListener("change", function () { state.dailyDatesTouched = true; });
+      $(id).addEventListener("change", function () {
+        state.dailyDatesTouched = true;
+        clearSingleDay("daily", "dailySingleDayStatus", true);
+      });
     });
     $("dailySingleDay").addEventListener("change", function () {
       applySingleDay("daily", this.value, "dailySingleDayStatus");
       changeDailyFilter(false);
     });
-    $("dailyStart").addEventListener("change", function () { clearSingleDay("daily", "dailySingleDayStatus"); });
-    $("dailyEnd").addEventListener("change", function () { clearSingleDay("daily", "dailySingleDayStatus"); });
     // 图表 viewBox 跟随容器宽度，窗口尺寸变化后重绘一次（用 rAF 合并连续事件）。
     var statsResizePending = false;
     window.addEventListener("resize", function () {

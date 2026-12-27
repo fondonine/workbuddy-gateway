@@ -70,11 +70,13 @@
     </div>
     <section class="usage-section" aria-labelledby="usageTitle">
       <div class="usage-heading">
-        <div><h2 id="usageTitle">用量与性能</h2></div>
+        <div><h2 id="usageTitle">用量与性能</h2><span id="statsDisplayedDates" class="hint"></span></div>
+        <span class="hint">最多查询 1 年，含起止日期</span>
       </div>
       <div class="stats-controls">
         <label>统计粒度<select id="statsPeriod"><option value="hour">小时</option><option value="day" selected>日</option><option value="week">周</option><option value="month">月</option></select></label>
         <label class="stats-account">统计范围<select id="statsAccount"><option value="">全局 · 全部账号</option></select></label>
+        <label class="stats-model">模型<select id="statsModel"><option value="">全部模型</option></select></label>
         <label>单日数据<input id="statsSingleDay" type="date" title="选择某一天后，开始与结束日期自动设为该日；清空恢复区间查询"></label>
         <label>开始日期<input id="statsStart" type="date"></label>
         <label>结束日期<input id="statsEnd" type="date"></label>

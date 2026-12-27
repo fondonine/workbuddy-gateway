@@ -609,6 +609,10 @@ func statsNextBucket(at time.Time, period string) time.Time {
 
 // 只读且走既有管理鉴权。UTC+8 日历日，周从周一开始；end 为包含的结束日。
 func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
+	handleWebUIStatsAt(w, r, time.Now())
+}
+
+func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "统计接口只读，仅支持 GET")
 		return
@@ -622,7 +626,8 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "时间维度只能是 hour/day/week/month")
 		return
 	}
-	now := time.Now().In(statsZone)
+	now = now.In(statsZone)
+	nowMS := now.UnixMilli()
 	to := statsBucketStart(now, "day").AddDate(0, 0, 1)
 	from := to.AddDate(0, 0, -30)
 	switch period {
@@ -649,20 +654,21 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		}
 		to = t.AddDate(0, 0, 1)
 	}
-	if !from.Before(to) || to.Sub(from) > 10*366*24*time.Hour {
-		writeJSONError(w, http.StatusBadRequest, "日期范围无效或超过10年")
+	// end 包含当天，to 是次日零点。按日历年确定上限，覆盖闰年的 8784 小时。
+	if !from.Before(to) {
+		writeJSONError(w, http.StatusBadRequest, "开始日期不能晚于结束日期")
+		return
+	}
+	if to.After(from.AddDate(1, 0, 0)) {
+		writeJSONError(w, http.StatusBadRequest, "统计范围最多 1 年，起止日期均计入")
 		return
 	}
 	buckets := []statsBucket{}
 	index := map[int64]int{}
 	for at := statsBucketStart(from, period); at.Before(to); at = statsNextBucket(at, period) {
-		if len(buckets) >= 800 {
-			writeJSONError(w, http.StatusBadRequest, "时间桶超过800，请缩小范围或选择日/周/月")
-			return
-		}
 		label := at.Format("2006-01-02")
 		if period == "hour" {
-			label = at.Format("01-02 15:00")
+			label = at.Format("2006-01-02 15:00") + " UTC+8"
 		} else if period == "month" {
 			label = at.Format("2006-01")
 		}
@@ -672,6 +678,7 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 	requestStats.Lock()
 	account := q.Get("account")
 	site := q.Get("site")
+	model := normalizeModelName(q.Get("model"))
 	if site != "" && site != "cn" && site != "intl" {
 		requestStats.Unlock()
 		writeJSONError(w, http.StatusBadRequest, "站点维度只能是 cn 或 intl")
@@ -685,6 +692,7 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	choices := []map[string]string{}
+	modelChoices := map[string]bool{}
 	for id, a := range requestStats.document.Accounts {
 		choices = append(choices, map[string]string{"id": id, "file": a.File, "edition": a.Edition})
 	}
@@ -703,11 +711,20 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		edition        string
 	}
 	daily := map[dailyKey]*statsDailyRow{}
+	fromMS, toMS := from.UnixMilli(), to.UnixMilli()
 	for _, row := range requestStats.document.Requests {
-		if (account != "" && row.Account != account) || row.At < from.UnixMilli() || row.At >= to.UnixMilli() {
+		if row.At < fromMS || row.At >= toMS || row.At > nowMS || (account != "" && row.Account != account) {
 			continue
 		}
 		if site != "" && requestStats.document.Accounts[row.Account].Edition != site {
+			continue
+		}
+		// 候选项仅受时间和账号范围限制，选定模型后仍能切换到其他模型。
+		row.Model = normalizeModelName(row.Model)
+		if row.Model != "" {
+			modelChoices[row.Model] = true
+		}
+		if model != "" && row.Model != model {
 			continue
 		}
 		summary.add(row)
@@ -758,6 +775,7 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 			d.CreditSamples++
 		}
 	}
+	rev := requestStats.revision
 	startedAt, mode, problem, savedAt := requestStats.document.StartedAt, requestStats.mode, requestStats.problem, requestStats.lastSaved
 	requestStats.Unlock()
 	summary.average()
@@ -773,6 +791,11 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		m.average()
 		models = append(models, m)
 	}
+	modelList := make([]string, 0, len(modelChoices))
+	for name := range modelChoices {
+		modelList = append(modelList, name)
+	}
+	sort.Strings(modelList)
 	sort.Slice(models, func(i, j int) bool {
 		if models[i].Tokens != models[j].Tokens {
 			return models[i].Tokens > models[j].Tokens
@@ -828,17 +851,17 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 	}
 	futureBuckets := 0
 	for _, bucket := range buckets {
-		if bucket.Start > now.UnixMilli() {
+		if bucket.Start > nowMS {
 			futureBuckets++
 		}
 	}
 	log.Printf("[统计查询] traceId=%s 维度=%s 单账号=%t 时间桶=%d 尚未开始的桶=%d 图表截止毫秒=%d 请求记录=%d 耗时线条=%d 存储=%s 结果=成功 说明=未来桶保留时间轴但不画点线柱、不补零；当前桶与过去零值正常展示；耗时按模型分别平均；UTC+8，周一开周；仅读内存聚合，不请求上游", debugTraceID(r), period, account != "", len(buckets), futureBuckets, now.UnixMilli(), summary.Requests, len(modelLatency), mode)
 	writeAdminData(w, r, map[string]any{
-		"period": period, "account": account, "site": site, "timezone": "Asia/Shanghai",
+		"period": period, "account": account, "site": site, "model": model, "modelChoices": modelList, "timezone": "Asia/Shanghai",
 		"start": from.Format("2006-01-02"), "end": to.AddDate(0, 0, -1).Format("2006-01-02"),
 		"startedAt": startedAt, "accounts": choices, "summary": summary, "buckets": buckets, "models": models, "modelLatency": modelLatency,
 		"dailyAccounts": dailyRows, "dailyRowCount": dailyTotal, "dailyTruncated": dailyTruncated,
-		"ttftMetric": ttftMetric, "serverTime": now.UnixMilli(),
+		"ttftMetric": ttftMetric, "serverTime": nowMS, "dataRevision": rev,
 		"storage": map[string]any{"mode": mode, "message": problem, "lastSavedAt": savedAt},
 	})
 }

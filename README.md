@@ -4,7 +4,7 @@
 
 ## 个人定制版（fondonine fork）
 
-本仓库是 [fondonine/workbuddy-gateway](https://github.com/fondonine/workbuddy-gateway)，基于上游 [CangShui/workbuddy-gateway](https://github.com/CangShui/workbuddy-gateway) 二次开发，当前版本 **v1.14.57**。
+本仓库是 [fondonine/workbuddy-gateway](https://github.com/fondonine/workbuddy-gateway)，基于上游 [CangShui/workbuddy-gateway](https://github.com/CangShui/workbuddy-gateway) 二次开发，当前版本 **v1.14.58**。
 
 本定制版保留本地历史版本号线（例如本地 v1.14.49 的“剩余额度最高优先”调度属于定制特性），与上游版本号并不一一对应。上游最新修复会按需移植，并在 [使用手册](docs/user-guide.md) 中记录。
 
@@ -14,6 +14,20 @@
 - **可观测与运维**：日常用量可视化（SVG 环形图）、账号备注、账号健康度、一键签到、运行日志与状态快照写入优化。
 - **协议兼容**：OpenAI / Anthropic 协议、国内/国际双站、身份替换与响应身份还原、多 Harness 出站兼容。
 - **上游同步**：已移植上游 v1.14.49 相关修复，包括国内站 CodeBuddy CLI 2.191.3 出站契约、`401 invalid_token` 单次续期重试、并发刷新共享且迟到的刷新不覆盖重新登录、MiniMax M4 历史推理回传、状态快照空闲写入优化，以及仅在上游明确返回失效信号时才停止调度并保留凭据的登录失效判定。
+
+## Codex 在线模型目录
+
+`GET /v1/models` 返回标准 OpenAI `data` 列表。`GET /v1/codex/models` 返回 Codex 原生 `models` 目录。两份列表使用现有模型缓存和过滤规则，模型 ID 一致，禁用模型从两份列表隐藏。WorkBuddy 的 Codex 供应商应将 `model_catalog_url` 指向 `/v1/codex/models`。
+
+在 Codex 的 WorkBuddy 供应商配置中设置完整的目录 URL。例如，网关在本机使用默认端口时，填写 `model_catalog_url = "http://127.0.0.1:8317/v1/codex/models"`。
+
+## 用量统计
+
+在「用量与性能」中选择模型，可与站点、账号和日期组合查询。默认显示全部模型。管理接口 `GET /admin/api/stats` 支持可选参数 `model`，按完整模型 ID 匹配。候选项来自当前统计范围内已有的调用记录，无需新增存储或依赖。摘要、趋势和排名使用相同的筛选条件。
+
+总览按服务器查询时间汇总用量，未来时段留空，小时浮层显示完整日期和 UTC+8。小时、日、周、月均支持查询连续一年，含起止日期。全年按小时查询时，平年有 8,760 个时间点，闰年有 8,784 个。
+
+「每日用量」页单独选择账号和日期。两个页面均支持单日查询。未保存日期筛选时默认显示最近 30 天，单日输入框预填北京时间今天。选择单日后自动查询并记忆，清空单日值可恢复日期区间；仅显示默认日期不会写入记忆。
 
 ## 快速开始
 
