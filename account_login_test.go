@@ -177,6 +177,37 @@ func TestAccountAddEndpointValidatesInputWithoutUpstream(t *testing.T) {
 	}
 }
 
+func TestAccountAddDoneSuggestsNextAvailableFile(t *testing.T) {
+	chdirTemp(t)
+	s := &loginSession{ID: newLoginSessionID(), File: "workbuddy1.json", status: "pending"}
+	loginSessionsMu.Lock()
+	loginSessions[s.ID] = s
+	loginSessionsMu.Unlock()
+	defer forgetLoginSession(s.ID)
+	query := func() map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handleWebUIAccountAdd(rec, httptest.NewRequest(http.MethodGet, "/admin/api/account-add?id="+s.ID, nil))
+		var data map[string]any
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &data) != nil {
+			t.Fatalf("login status: %d %s", rec.Code, rec.Body)
+		}
+		return data
+	}
+	if query()["defaultFile"] != nil {
+		t.Fatal("等待扫码时不应切换凭据名")
+	}
+	for _, name := range []string{s.File, "workbuddy2.json.disabled", "workbuddy4.json"} {
+		if err := os.WriteFile(name, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.finish("done", "", nil, s.File)
+	if data := query(); data["savedAs"] != s.File || data["defaultFile"] != "workbuddy3.json" {
+		t.Fatalf("保存后应跳过占用编号并填补空缺: %v", data)
+	}
+}
+
 func TestLoginSessionSnapshotReportsRemainingTime(t *testing.T) {
 	s := &loginSession{
 		ID: "login-snapshot-test", Site: "cn", File: "workbuddy1.json",
@@ -257,10 +288,12 @@ func TestAccountAddEndpointReturnsExpiredStatus(t *testing.T) {
 
 func TestBeginAccountLoginCNUsesCLI21913Headers(t *testing.T) {
 	chdirTemp(t)
+	oldAccounts, oldRR := accounts, rrIndex
+	accounts, rrIndex = nil, 0
+	t.Cleanup(func() { accounts, rrIndex = oldAccounts, oldRR })
 	var mu sync.Mutex
 	var stateQuery string
 	var stateHeaders, pollHeaders, acctHeaders http.Header
-	done := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -276,10 +309,6 @@ func TestBeginAccountLoginCNUsesCLI21913Headers(t *testing.T) {
 		case "/v2/plugin/login/account":
 			acctHeaders = r.Header.Clone()
 			_, _ = w.Write([]byte(`{"code":0,"data":{"uid":"u-1","nickname":"nick"}}`))
-			select {
-			case done <- struct{}{}:
-			default:
-			}
 		default:
 			t.Errorf("unexpected login path: %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -297,6 +326,16 @@ func TestBeginAccountLoginCNUsesCLI21913Headers(t *testing.T) {
 		t.Fatalf("beginAccountLogin failed: %v", err)
 	}
 	defer sess.cancel()
+	defer forgetLoginSession(sess.ID)
+	// 最后一次 HTTP 请求结束后仍有凭据落盘和账号加载，等会话结束再清理临时目录。
+	waitForTestCondition(t, 5*time.Second, func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.status != "pending"
+	})
+	if sess.status != "done" {
+		t.Fatalf("login session status=%s", sess.status)
+	}
 
 	if stateQuery != "platform=CLI" {
 		t.Fatalf("state query=%q want platform=CLI", stateQuery)
@@ -314,11 +353,6 @@ func TestBeginAccountLoginCNUsesCLI21913Headers(t *testing.T) {
 		t.Fatalf("unexpected state headers: %+v", stateHeaders)
 	}
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("login polling did not finish in time")
-	}
 	mu.Lock()
 	defer mu.Unlock()
 	if pollHeaders.Get("User-Agent") != "CLI/2.191.3 CodeBuddy/2.191.3" ||

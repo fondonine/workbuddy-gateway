@@ -268,8 +268,14 @@ func handleWebUIClientEvent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// 只脱敏输出副本，不能修改用于业务判断的原始状态或磁盘文件。
 func writeAdminData(w http.ResponseWriter, r *http.Request, value any) {
+	if safe, ok := redactedAdminData(w, r, value); ok {
+		writeJSON(w, http.StatusOK, safe)
+	}
+}
+
+// 先把结构体和切片转换成可递归脱敏的副本，统计缓存与普通响应共用同一规则。
+func redactedAdminData(w http.ResponseWriter, r *http.Request, value any) (any, bool) {
 	raw, err := json.Marshal(value)
 	var copyValue any
 	if err == nil {
@@ -280,7 +286,7 @@ func writeAdminData(w http.ResponseWriter, r *http.Request, value any) {
 	if err != nil {
 		log.Printf("[管理响应] traceId=%s 阶段=编码 结果=失败 原因=%v", debugTraceID(r), err)
 		writeJSONError(w, http.StatusInternalServerError, "管理数据编码失败")
-		return
+		return nil, false
 	}
-	writeJSON(w, http.StatusOK, redactDebugValue(copyValue))
+	return redactDebugValue(copyValue), true
 }

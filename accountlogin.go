@@ -426,13 +426,25 @@ func findLoginSession(id string) *loginSession {
 // deleteAccountCredential 删除指定凭据文件（只认账号池里已有的那个路径）。
 func deleteAccountCredential(name string) (string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || name != filepath.Base(name) {
+	if name == "" || strings.ContainsAny(name, "*?") {
+		return "", errors.New("凭据名无效")
+	}
+	cleanName := filepath.Clean(name)
+	if cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
 		return "", errors.New("凭据名无效")
 	}
 	accountMu.Lock()
 	target, duplicates := "", 0
 	for _, acc := range accounts {
-		if filepath.Base(acc.Path) == name {
+		match := filepath.Clean(acc.Path) == cleanName
+		if !match && filepath.IsAbs(name) {
+			if accountPath, pathErr := filepath.Abs(acc.Path); pathErr == nil {
+				if requestedPath, requestErr := filepath.Abs(name); requestErr == nil {
+					match = filepath.Clean(accountPath) == filepath.Clean(requestedPath)
+				}
+			}
+		}
+		if match || (!filepath.IsAbs(name) && filepath.Base(acc.Path) == name && name == filepath.Base(name)) {
 			duplicates++
 			target = acc.Path
 		}
@@ -509,7 +521,11 @@ func handleWebUIAccountAdd(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "登录会话不存在或已结束，请重新获取登录接口")
 			return
 		}
-		writeAdminData(w, r, s.snapshot())
+		body := s.snapshot()
+		if body["status"] == "done" {
+			body["defaultFile"] = suggestCredentialFileName()
+		}
+		writeAdminData(w, r, body)
 	case http.MethodPost:
 		var input struct {
 			Site string `json:"site"`
